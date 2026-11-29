@@ -334,6 +334,11 @@ async fn json_body_completion_and_rejections() {
                     .await
                     .unwrap();
                 assert_eq!(response.status().as_u16(), expected);
+                assert!(response.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("text/plain"));
+                assert!(!response.text().await.unwrap().is_empty());
             }
         }
         let response = client
@@ -344,6 +349,87 @@ async fn json_body_completion_and_rejections() {
             .unwrap();
         assert_eq!(response.status().as_u16(), 422);
     }
+}
+
+// Exercise every inference route with both wire protocols and framing modes.
+// Valid JSON at the boundary must reach model resolution, not body rejection.
+async fn inference_body_limit(h2: bool) {
+    let limit = 4096;
+    let server = Server::with_body_limit(DETECT_MS, limit).await;
+    let client = body_client(h2);
+    for path in [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/embeddings",
+        "/v1/rerank",
+        "/v1/reranking",
+        "/rerank",
+    ] {
+        for streamed in [false, true] {
+            for size in [limit - 1, limit, limit + 1] {
+                let mut json = br#"{"model":"missing"}"#.to_vec();
+                json.resize(size, b' ');
+                let body = if streamed {
+                    let bytes = bytes::Bytes::from(json);
+                    let chunks: Vec<_> = (0..bytes.len())
+                        .step_by(1024)
+                        .map(|start| {
+                            Ok::<_, std::io::Error>(
+                                bytes.slice(start..(start + 1024).min(bytes.len())),
+                            )
+                        })
+                        .collect();
+                    reqwest::Body::wrap_stream(futures::stream::iter(chunks))
+                } else {
+                    reqwest::Body::from(json)
+                };
+                let request = client
+                    .post(format!("http://{}{path}", server.addr))
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .build()
+                    .unwrap();
+                if streamed {
+                    assert!(request.headers().get("content-length").is_none());
+                }
+                let response = client.execute(request).await.unwrap();
+                assert_eq!(
+                    response.version(),
+                    if h2 {
+                        reqwest::Version::HTTP_2
+                    } else {
+                        reqwest::Version::HTTP_11
+                    }
+                );
+                let status = response.status().as_u16();
+                let text = response.text().await.unwrap();
+                let expected = if size > limit { 400 } else { 404 };
+                assert_eq!(
+                    status, expected,
+                    "{path}: h2={h2} streamed={streamed} size={size}: {text}"
+                );
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    value["error"]["type"],
+                    if size > limit {
+                        "invalid_request_error"
+                    } else {
+                        "model_not_found"
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn http1_inference_body_limit() {
+    inference_body_limit(false).await;
+}
+
+#[tokio::test]
+async fn h2c_inference_body_limit() {
+    inference_body_limit(true).await;
 }
 
 async fn json_body_limit(h2: bool, path: &str, raised: bool) {
@@ -405,7 +491,20 @@ async fn json_body_limit(h2: bool, path: &str, raised: bool) {
                 200
             };
             let status = response.status().as_u16();
+            let content_type = response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
             let response_body = response.text().await.unwrap();
+            if size > limit {
+                assert!(
+                    content_type.starts_with("text/plain"),
+                    "{path}: {content_type}"
+                );
+                assert!(!response_body.is_empty());
+            }
             if path == "/cluster/gossip" {
                 let nodes: serde_json::Value = client
                     .get(format!("http://{}/cluster/nodes", server.addr))

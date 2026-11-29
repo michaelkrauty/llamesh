@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.23.2] - 2026-11-29
+
+### Fixed
+
+- Clarify request body limit responses: inference body collection failures return 400 with an `invalid_request_error`, while oversized prewarm and HTTP gossip JSON receive a plain-text 413 extractor rejection. Cover fixed-length and streamed bodies over HTTP/1 and h2c.
+
 ## [1.23.1] - 2026-11-23
 
 ### Fixed

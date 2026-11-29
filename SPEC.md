@@ -805,9 +805,10 @@ This is intentionally compatible with the error envelope used by OpenAI and the 
 The proxy uses standard HTTP status codes with the following canonical mappings:
 
 * `400 Bad Request`:
-  * `type`: `"invalid_request_error"`.
+  * `type`: `"invalid_request_error"` for inference errors. Prewarm and HTTP gossip JSON extractor rejections, such as malformed JSON, use plain text instead.
   * Conditions:
     * Malformed JSON.
+    * An inference request body exceeds `request_body_limit_bytes` or otherwise fails during collection. This applies to fixed-length and streamed bodies over HTTP/1 and h2c; a body exactly at the limit is accepted for further processing.
     * Invalid `model` values; other parameter validation is delegated to the backend.
     * Missing required fields.
     * `X-Llama-Mesh-Hops` exceeds `max_hops`.
@@ -827,9 +828,9 @@ The proxy uses standard HTTP status codes with the following canonical mappings:
   * Conditions:
     * Request body read timed out (`body_read_timeout_ms`). This bounds body collection for inference endpoints, administrative prewarm, and HTTP gossip, including HTTPS and h2c ingress. It does not limit subsequent model loading or handler processing.
 * `409 Conflict`:
-  * Returned by `POST /admin/rebuild-llama` while a rebuild is already in progress. Like the other results of the administrative endpoints (prewarm's `400`, `404`, and `503` outcomes), its body is `{"status": "error", "message": "...", ...}` rather than the error envelope. The health probes, including `/readyz` while the node is draining, likewise report `{"status": ..., "message": ...}`.
+  * Returned by `POST /admin/rebuild-llama` while a rebuild is already in progress. Like prewarm handler errors (`400`, `404`, and `503`), its body is `{"status": "error", "message": "...", ...}` rather than the error envelope. The health probes, including `/readyz` while the node is draining, likewise report `{"status": ..., "message": ...}`.
 * `413 Payload Too Large`:
-  * Administrative prewarm or HTTP gossip JSON exceeds `request_body_limit_bytes`, including streamed bodies without a declared length. Inference endpoints retain their existing 400 response for body collection errors.
+  * Administrative prewarm or HTTP gossip JSON exceeds `request_body_limit_bytes`, including streamed bodies without a declared length. These extractor rejections have a plain-text body rather than the error envelope. Inference body collection errors instead return 400 `invalid_request_error`.
 * `500 Internal Server Error`:
   * `type`: `"internal_error"`.
   * Conditions:
