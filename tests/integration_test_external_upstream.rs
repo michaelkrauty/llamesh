@@ -324,6 +324,8 @@ struct Ctx {
     pid: u32,
     client: reqwest::Client,
     cookbook_path: PathBuf,
+    /// The node's console log (JSON lines).
+    log_path: PathBuf,
 }
 
 /// Health checks fast enough that health changes take well under a second.
@@ -444,12 +446,16 @@ where
         .unwrap();
     tokio::fs::write(&cookbook_path, cookbook).await.unwrap();
 
+    let log_path = root.join(format!("tests/node_{}.log", spec.suffix));
+    let log = std::fs::File::create(&log_path).unwrap();
     cleanup_by_port_range_pattern(spec.port_pattern).await;
     let mut child = tokio::process::Command::new(llamesh_binary(&root))
         .arg("--config")
         .arg(&config_path)
         .arg("--cookbook")
         .arg(&cookbook_path)
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
         .kill_on_drop(true)
         .spawn()
         .expect("failed to start llamesh");
@@ -468,6 +474,7 @@ where
             .build()
             .unwrap(),
         cookbook_path: cookbook_path.clone(),
+        log_path: log_path.clone(),
     };
     let outcome = if wait_for_ready(&ctx.base_url).await {
         AssertUnwindSafe(body(ctx)).catch_unwind().await
@@ -476,9 +483,21 @@ where
     };
 
     graceful_stop(&mut child).await;
+    if outcome.is_err() {
+        // The node's output went to its log file; show it with the failure.
+        if let Ok(log) = tokio::fs::read_to_string(&log_path).await {
+            eprint!("{log}");
+        }
+    }
     cleanup_procs(&format!("mock_server_{}.sh", spec.suffix)).await;
     cleanup_by_port_range_pattern(spec.port_pattern).await;
-    for path in [&config_path, &cookbook_path, &mock_script, &metrics_path] {
+    for path in [
+        &config_path,
+        &cookbook_path,
+        &mock_script,
+        &metrics_path,
+        &log_path,
+    ] {
         let _ = tokio::fs::remove_file(path).await;
     }
     let _ = tokio::fs::remove_file(metrics_path.with_extension("tmp")).await;
@@ -542,6 +561,70 @@ impl Ctx {
             headers: response.headers().clone(),
             body: response.text().await.unwrap_or_default(),
         }
+    }
+
+    /// A chat completion with `x-request-id: request_id`, sent in the
+    /// background.
+    fn spawn_chat_with_id(&self, request_id: &'static str) -> tokio::task::JoinHandle<Reply> {
+        let ctx = self.clone();
+        tokio::spawn(async move {
+            let response = ctx
+                .client
+                .post(format!("{}/v1/chat/completions", ctx.base_url))
+                .header("content-type", "application/json")
+                .header("x-request-id", request_id)
+                .body(chat_body())
+                .send()
+                .await
+                .expect("request failed");
+            Reply {
+                status: response.status(),
+                headers: response.headers().clone(),
+                body: response.text().await.unwrap_or_default(),
+            }
+        })
+    }
+
+    /// The logged `request_answered` and `request_abandoned` events, as
+    /// `(event, request_id, status)`; `status` is 0 for an abandonment.
+    fn outcomes(&self) -> Vec<(String, String, u64)> {
+        std::fs::read_to_string(&self.log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| {
+                matches!(
+                    v["fields"]["event"].as_str(),
+                    Some("request_answered" | "request_abandoned")
+                )
+            })
+            .map(|v| {
+                assert!(v["fields"]["elapsed_ms"].is_u64(), "{v}");
+                (
+                    v["fields"]["event"].as_str().unwrap().to_string(),
+                    v["span"]["request_id"].as_str().unwrap_or("").to_string(),
+                    v["fields"]["status"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
+    async fn abandoned_total(&self) -> Option<u64> {
+        self.metrics().await.lines().find_map(|line| {
+            line.strip_prefix("proxy_requests_abandoned_total ")?
+                .trim()
+                .parse()
+                .ok()
+        })
+    }
+
+    async fn wait_for_abandoned(&self, count: u64) {
+        wait_until(
+            &format!("{count} abandoned requests"),
+            Duration::from_secs(12),
+            || async { self.abandoned_total().await == Some(count) },
+        )
+        .await;
     }
 
     async fn chat(&self) -> Reply {
@@ -1266,6 +1349,105 @@ async fn upstream_only_profile_falls_back_to_a_peer() {
             );
         })
         .await;
+    })
+    .await;
+}
+
+fn outcome(event: &str, request_id: &str, status: u64) -> (String, String, u64) {
+    (event.to_string(), request_id.to_string(), status)
+}
+
+#[tokio::test]
+async fn answered_request_is_logged() {
+    let stub = Stub::start(200, Mode::ok()).await;
+    let book = cookbook(true, Some(upstream_yaml(&stub.url, "")));
+    let s = spec("ext_up_answered", "127.0.0.1:9288", 13580, "1358[0-9]");
+    with_node(s, book, |ctx| async move {
+        ctx.wait_healthy(true).await;
+        ctx.spawn_chat_with_id("answered-1")
+            .await
+            .unwrap()
+            .assert_upstream();
+        wait_until(
+            "the outcome to be logged",
+            Duration::from_secs(5),
+            || async { !ctx.outcomes().is_empty() },
+        )
+        .await;
+        assert_eq!(
+            ctx.outcomes(),
+            vec![outcome("request_answered", "answered-1", 200)]
+        );
+        assert_eq!(ctx.abandoned_total().await, Some(0));
+        assert_eq!(
+            ctx.get_json("/metrics/json").await["requests_abandoned_total"],
+            0
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn request_abandoned_at_the_upstream_is_logged_and_counted() {
+    let stub = Stub::start(200, Mode::Hold).await;
+    let book = cookbook(true, Some(upstream_yaml(&stub.url, "")));
+    let s = spec("ext_up_abandon_sent", "127.0.0.1:9289", 13590, "1359[0-9]");
+    with_node(s, book, |ctx| async move {
+        ctx.wait_healthy(true).await;
+        let request = ctx.spawn_chat_with_id("sent-1");
+        wait_until("the held request", Duration::from_secs(10), || async {
+            stub.held() == 1
+        })
+        .await;
+        request.abort();
+        ctx.wait_for_abandoned(1).await;
+        assert_eq!(
+            ctx.outcomes(),
+            vec![outcome("request_abandoned", "sent-1", 0)]
+        );
+        assert_eq!(
+            ctx.get_json("/metrics/json").await["requests_abandoned_total"],
+            1
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn request_abandoned_waiting_for_a_turn_is_logged_and_counted() {
+    let stub = Stub::start(200, Mode::Hold).await;
+    let book = cookbook(true, Some(upstream_yaml(&stub.url, "")));
+    let s = spec("ext_up_abandon_turn", "127.0.0.1:9290", 13600, "1360[0-9]");
+    with_node(s, book, |ctx| async move {
+        ctx.wait_healthy(true).await;
+        let held = ctx.spawn_chat_with_id("held-1");
+        wait_until("the held request", Duration::from_secs(10), || async {
+            stub.held() == 1
+        })
+        .await;
+        let waiting = ctx.spawn_chat_with_id("waiting-1");
+        ctx.wait_for_requests(2).await;
+        waiting.abort();
+        ctx.wait_for_abandoned(1).await;
+        assert_eq!(
+            ctx.outcomes(),
+            vec![outcome("request_abandoned", "waiting-1", 0)]
+        );
+
+        stub.release();
+        held.await.unwrap().assert_upstream();
+        wait_until(
+            "the answer to be logged",
+            Duration::from_secs(5),
+            || async { ctx.outcomes().len() == 2 },
+        )
+        .await;
+        assert_eq!(
+            ctx.outcomes()[1],
+            outcome("request_answered", "held-1", 200)
+        );
+        assert_eq!(stub.posts().len(), 1, "the abandoned request was sent");
+        assert_eq!(ctx.abandoned_total().await, Some(1));
     })
     .await;
 }

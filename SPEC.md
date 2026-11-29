@@ -888,9 +888,10 @@ For full semantics (including drain/shutdown behavior), see **Health, Readiness,
 * `GET /metrics` -> Prometheus-style metrics (canonical source for real-time scraping).
 * `GET /metrics/json` -> JSON-encoded metrics for ad-hoc inspection or tooling.
 
-Key `proxy_*` series exposed. Gauges reflect the current moment; most counters are cumulative and persist across restarts via the metrics snapshot. Several are per-process and reset on restart instead: the **Streaming** and **External upstreams** groups, `proxy_instances_crashed_total`, and the `proxy_queue_wait_*` counters.
+Key `proxy_*` series exposed. Gauges reflect the current moment; most counters are cumulative and persist across restarts via the metrics snapshot. Several are per-process and reset on restart instead: the **Abandoned requests**, **Streaming** and **External upstreams** groups, `proxy_instances_crashed_total`, and the `proxy_queue_wait_*` counters.
 
 * **Request handling** — `proxy_requests_total`, `proxy_errors_total`, and `proxy_current_requests` count inference requests admitted into routing, their errors, and those still in flight, respectively. They exclude failures before routing admission, such as authentication, body/JSON parsing, invalid model values, and local endpoint incompatibility. A request held for an external upstream, waiting its turn or sent and not yet answered in full, is in flight.
+* **Abandoned requests** (per-process, reset on restart) — `proxy_requests_abandoned_total` (inference requests whose client went away before they were answered, each logged as `request_abandoned`; `requests_abandoned_total` in `/metrics/json`).
 * **Queueing** — `proxy_queue_length` (waiting now), `proxy_queue_drops_total{reason}` (`full` / `timeout` / `global_limit`), `proxy_queue_wait_total_ms` and `proxy_queue_wait_count` (cumulative wait time and count), `proxy_queue_pending_tokens`.
 * **Node resources** — `proxy_node_active_instances`; `proxy_node_effective_vram_mb` / `proxy_node_max_vram_mb` (VRAM used for admission vs the configured guardrail) and the `_sysmem_` equivalents; `proxy_node_llamesh_vram_mb`, `proxy_node_llamesh_sysmem_mb` (VRAM and system memory attributed to llamesh-managed instances), `proxy_node_external_vram_mb`, `proxy_node_device_vram_used_mb`, `proxy_node_device_vram_total_mb`; `proxy_node_gpu_telemetry_available` (1/0).
 * **Cluster health & recovery** — `proxy_circuit_breaker_state{peer}` (0=closed, 1=open, 2=half-open), `proxy_wedged_instances_killed_total` (local instances stopped by the wedged-instance watchdog), `proxy_instances_crashed_total` (local instances that exited abnormally — a fault signal or non-zero exit, excluding a graceful `SIGTERM` — observed by the liveness check; per-process, resets on restart).
@@ -1507,6 +1508,13 @@ Examples of log events:
   * `event="cold_oom_evict_stage1"`, `count` - Evicting idle instances for cold-start OOM recovery.
   * `event="cold_oom_evict_stage2_start"`, `count` - Beginning graceful eviction of all instances.
   * `event="cold_oom_evict_stage2_drain_complete"` - All instances drained, proceeding with eviction.
+
+* Requests:
+
+  * `event="request_answered"`, `status`, `elapsed_ms` - An inference request that logged `Received request` produced its response, or the error that replaced it, `elapsed_ms` after `Received request`; `status` is the HTTP status. For a streamed response this marks the response head; the body follows it.
+  * `event="request_abandoned"`, `elapsed_ms` - The client went away before the request was answered, whether the server saw its connection close or the request ended with the `client_disconnected` error. Counted in `proxy_requests_abandoned_total`.
+
+  Each inference request that logs `Received request` logs exactly one of the two, in the same `request` span. A request a peer forwarded is logged by each node that received it.
 
 * Routing:
 
