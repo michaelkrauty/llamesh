@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-11-29
+
+### Added
+
+- Log how each inference request ends. A request logged `Received request` and the route it took, but not its outcome: a request whose client gave up, while it waited in a queue or for a turn at an external upstream or after it had been sent on, left no trace, and abandonments could only be inferred from the difference between counters. Each request that logs `Received request` now also logs, in the same span, either `request_answered`, with the HTTP status and the time since it was received, once its response or the error that replaced it is ready (for a streamed response, its head), or `request_abandoned`, with the elapsed time, when its client went away first. `proxy_requests_abandoned_total` (`requests_abandoned_total` in `/metrics/json`) counts the abandoned requests; like the other per-process counters, it resets on restart.
+
 ## [1.23.2] - 2026-11-29
 
 ### Fixed

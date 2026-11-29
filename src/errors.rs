@@ -129,6 +129,12 @@ impl AppError {
         )
     }
 
+    /// Whether this is the [`AppError::client_disconnected`] error: the client
+    /// went away before the request was answered.
+    pub fn is_client_disconnected(&self) -> bool {
+        self.error.type_ == "client_disconnected"
+    }
+
     /// 503 returned while this node is draining for shutdown and no longer
     /// accepting new work. The condition is transient — the node is restarting
     /// and should accept requests again shortly — so the response carries a

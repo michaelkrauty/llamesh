@@ -1256,7 +1256,7 @@ pub async fn route_request(
     State(state): State<Arc<NodeState>>,
     conn_handle: Option<Extension<ConnectionHandle>>,
     req: Request<Body>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response<Body>, AppError> {
     let conn_handle = conn_handle.map(|Extension(h)| h);
     let (parts, body) = req.into_parts();
     let path_only = parts.uri.path().to_string();
@@ -1344,7 +1344,8 @@ pub async fn route_request(
         node_id = %state.config.node_id
     );
 
-    async move {
+    let mut outcome = RequestOutcome::new(span.clone());
+    let result = async move {
         info!("Received request");
 
         // Try local model resolution first. The cookbook version is sampled
@@ -2326,6 +2327,69 @@ pub async fn route_request(
     }
     .instrument(span)
     .await
+    .map(IntoResponse::into_response);
+    outcome.finish(&result);
+    result
+}
+
+/// Requests whose future was dropped, or that ended with the client-disconnected
+/// error, before they were answered (each logged as `request_abandoned`).
+/// Exposed as `proxy_requests_abandoned_total`; runtime-only (resets on restart).
+pub static REQUESTS_ABANDONED: AtomicU64 = AtomicU64::new(0);
+
+/// Logs how one inference request ended, in its `request` span: either
+/// `request_answered` from [`RequestOutcome::finish`], or `request_abandoned`
+/// when the client went away first (including when the request future is
+/// dropped, which `Drop` reports).
+struct RequestOutcome {
+    span: tracing::Span,
+    start: std::time::Instant,
+    finished: bool,
+}
+
+impl RequestOutcome {
+    fn new(span: tracing::Span) -> Self {
+        Self {
+            span,
+            start: std::time::Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn finish(&mut self, result: &Result<Response<Body>, AppError>) {
+        let status = match result {
+            Ok(response) => response.status(),
+            Err(e) if e.is_client_disconnected() => return,
+            Err(e) => e.status,
+        };
+        self.finished = true;
+        let _entered = self.span.enter();
+        info!(
+            event = "request_answered",
+            status = status.as_u16(),
+            elapsed_ms = self.elapsed_ms(),
+            "Request answered"
+        );
+    }
+}
+
+impl Drop for RequestOutcome {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        REQUESTS_ABANDONED.fetch_add(1, Ordering::Relaxed);
+        let _entered = self.span.enter();
+        info!(
+            event = "request_abandoned",
+            elapsed_ms = self.elapsed_ms(),
+            "Request abandoned by the client"
+        );
+    }
 }
 
 /// Node-wide + per-hash error counters for the local request being served,
@@ -4242,8 +4306,7 @@ mod tests {
 
         let refused = route_request(State(state.clone()), None, request)
             .await
-            .err()
-            .expect("a draining node took the request");
+            .expect_err("a draining node took the request");
         assert_eq!(refused.error.type_, "draining");
         assert_eq!(posts.load(Ordering::Relaxed), 0);
         assert_eq!(state.metrics.current_requests.load(Ordering::Relaxed), 0);
@@ -4446,8 +4509,7 @@ mod tests {
         )
         .await
         .expect("the connection did not time out")
-        .err()
-        .expect("a request the upstream never answered was served");
+        .expect_err("a request the upstream never answered was served");
         // Sooner, the stub closed the connection instead of silencing it.
         assert!(
             sent_at.elapsed() >= Duration::from_millis(2500),
@@ -4492,13 +4554,86 @@ mod tests {
 
         let error = route_request(State(state.clone()), None, chat_request())
             .await
-            .err()
-            .expect("a request the upstream never answered was served");
+            .expect_err("a request the upstream never answered was served");
         assert_eq!(error.error.type_, "upstream_error", "{error:?}");
         let upstream = state.upstreams.get("m", "default").unwrap();
         assert_eq!(upstream.failures_total.load(Ordering::Relaxed), 0);
         assert_eq!(state.metrics.current_requests.load(Ordering::Relaxed), 0);
         assert_eq!(state.upstreams.active_requests(), 0);
+    }
+
+    fn outcome_span() -> tracing::Span {
+        tracing::info_span!("request", request_id = "req-outcome-1")
+    }
+
+    fn outcome_lines(logged: &str) -> Vec<serde_json::Value> {
+        logged
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| {
+                matches!(
+                    v["fields"]["event"].as_str(),
+                    Some("request_answered" | "request_abandoned")
+                )
+            })
+            .collect()
+    }
+
+    fn assert_single_outcome(logged: &str, event: &str) -> serde_json::Value {
+        let lines = outcome_lines(logged);
+        assert_eq!(lines.len(), 1, "expected one outcome line: {logged}");
+        let line = lines.into_iter().next().unwrap();
+        assert_eq!(line["fields"]["event"], event);
+        assert_eq!(line["level"], "INFO");
+        assert_eq!(line["span"]["name"], "request");
+        assert_eq!(line["span"]["request_id"], "req-outcome-1");
+        assert!(line["fields"]["elapsed_ms"].is_u64(), "{line}");
+        line
+    }
+
+    #[tokio::test]
+    async fn request_outcome_logs_abandonment_when_dropped() {
+        let capture = crate::test_support::capture_logs(tracing::Level::INFO);
+        let before = REQUESTS_ABANDONED.load(Ordering::Relaxed);
+        let fut = async {
+            let _outcome = RequestOutcome::new(outcome_span());
+            std::future::pending::<()>().await;
+        };
+        assert!(timeout(Duration::from_millis(10), fut).await.is_err());
+        let line = assert_single_outcome(&capture.contents(), "request_abandoned");
+        assert!(line["fields"].get("status").is_none());
+        assert!(REQUESTS_ABANDONED.load(Ordering::Relaxed) > before);
+    }
+
+    #[tokio::test]
+    async fn request_outcome_logs_ok_status() {
+        let capture = crate::test_support::capture_logs(tracing::Level::INFO);
+        let mut outcome = RequestOutcome::new(outcome_span());
+        outcome.finish(&Ok(StatusCode::OK.into_response()));
+        drop(outcome);
+        let line = assert_single_outcome(&capture.contents(), "request_answered");
+        assert_eq!(line["fields"]["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn request_outcome_logs_error_status() {
+        let capture = crate::test_support::capture_logs(tracing::Level::INFO);
+        let mut outcome = RequestOutcome::new(outcome_span());
+        outcome.finish(&Err(AppError::upstream_unavailable("m")));
+        drop(outcome);
+        let line = assert_single_outcome(&capture.contents(), "request_answered");
+        assert_eq!(line["fields"]["status"], 503);
+    }
+
+    #[tokio::test]
+    async fn request_outcome_logs_client_disconnected_as_abandoned() {
+        let capture = crate::test_support::capture_logs(tracing::Level::INFO);
+        let before = REQUESTS_ABANDONED.load(Ordering::Relaxed);
+        let mut outcome = RequestOutcome::new(outcome_span());
+        outcome.finish(&Err(AppError::client_disconnected()));
+        drop(outcome);
+        assert_single_outcome(&capture.contents(), "request_abandoned");
+        assert!(REQUESTS_ABANDONED.load(Ordering::Relaxed) > before);
     }
 }
 
