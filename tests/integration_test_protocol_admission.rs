@@ -30,6 +30,19 @@ impl Server {
     }
 
     async fn with_body_limit(detect_ms: u64, body_limit: usize) -> Self {
+        // The port is picked by binding port 0 and released before the server
+        // binds it, so another process can take it in between. The server
+        // then exits, and the port may even answer for that process; start
+        // again on a new port.
+        for _ in 0..3 {
+            if let Some(server) = Self::spawn(detect_ms, body_limit).await {
+                return server;
+            }
+        }
+        panic!("server failed to start on three ports");
+    }
+
+    async fn spawn(detect_ms: u64, body_limit: usize) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -95,22 +108,25 @@ http:
         };
         let client = body_client(false);
         let mut last_error = None;
-        timeout(Duration::from_secs(10), async {
+        let started = timeout(Duration::from_secs(10), async {
             loop {
-                assert!(
-                    server.child.try_wait().unwrap().is_none(),
-                    "server at {addr} exited during startup: {last_error:?}"
-                );
+                if server.child.try_wait().unwrap().is_some() {
+                    eprintln!("server at {addr} exited during startup: {last_error:?}");
+                    break false;
+                }
                 // A successful TCP connect alone does not establish readiness.
                 // Retry only startup transport failures, within this bound;
                 // requests made by the tests below retain strict assertions.
                 match client.get(format!("http://{addr}/version")).send().await {
+                    // Until the server holds the port, whatever answers is
+                    // another process that took it first.
+                    Ok(_) if !server.listening() => {}
                     Ok(response) => {
                         assert_eq!(response.status(), reqwest::StatusCode::OK);
                         match response.json::<serde_json::Value>().await {
                             Ok(body) => {
                                 assert!(body["version"].is_string(), "{addr}: {body}");
-                                break;
+                                break true;
                             }
                             Err(error) if error.is_decode() => {
                                 panic!("invalid startup response from {addr}: {error}")
@@ -125,7 +141,29 @@ http:
         })
         .await
         .unwrap_or_else(|_| panic!("server startup at {addr} timed out: {last_error:?}"));
-        server
+        started.then_some(server)
+    }
+
+    /// Whether the server itself holds the listening socket on its port.
+    fn listening(&self) -> bool {
+        let pid = self.child.id();
+        let tcp = std::fs::read_to_string(format!("/proc/{pid}/net/tcp")).unwrap_or_default();
+        let listener = tcp.lines().skip(1).find_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let port = u16::from_str_radix(fields[1].rsplit(':').next()?, 16).ok()?;
+            // State 0A is LISTEN.
+            (port == self.addr.port() && fields[3] == "0A")
+                .then(|| format!("socket:[{}]", fields[9]))
+        });
+        let Some(listener) = listener else {
+            return false;
+        };
+        std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                .any(|path| path.to_string_lossy() == listener)
+        })
     }
 
     async fn stalled(&self, prefix: &[u8]) -> TcpStream {
