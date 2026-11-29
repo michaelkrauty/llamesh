@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.23.2] - 2026-11-29
+
+### Fixed
+
+- Correct SPEC.md's description of request body rejections. It gave every prewarm `400` the `{"status": "error", ...}` body of the handler's own errors, but prewarm and HTTP gossip reject a body that is malformed, too large, or not sent as `application/json`, and gossip one that is not a gossip message, with Axum's plain-text rejection. It also left an inference request body over `request_body_limit_bytes` out of the `400` conditions, and listed neither the `415` nor the `422` response. The responses themselves are unchanged. New integration tests cover the limit on all six inference routes below, at, and just over it, with and without a declared length, over HTTP/1.1 and h2c, and check that an oversized prewarm or gossip body gets a plain-text `413`.
+
 ## [1.23.1] - 2026-11-23
 
 ### Fixed
