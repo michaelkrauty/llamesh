@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Clarify request body limit responses: inference body collection failures return 400 with an `invalid_request_error`, while oversized prewarm and HTTP gossip JSON receive a plain-text 413 extractor rejection. Cover fixed-length and streamed bodies over HTTP/1 and h2c.
+- Correct SPEC.md's description of request body rejections. It gave every prewarm `400` the `{"status": "error", ...}` body of the handler's own errors, but prewarm and HTTP gossip reject a body that is malformed, too large, or not sent as `application/json`, and gossip one that is not a gossip message, with Axum's plain-text rejection. It also left an inference request body over `request_body_limit_bytes` out of the `400` conditions, and listed neither the `415` nor the `422` response. The responses themselves are unchanged. New integration tests cover the limit on all six inference routes below, at, and just over it, with and without a declared length, over HTTP/1.1 and h2c, and check that an oversized prewarm or gossip body gets a plain-text `413`.
 
 ## [1.23.1] - 2026-11-23
 

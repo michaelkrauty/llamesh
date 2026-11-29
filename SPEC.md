@@ -805,10 +805,10 @@ This is intentionally compatible with the error envelope used by OpenAI and the 
 The proxy uses standard HTTP status codes with the following canonical mappings:
 
 * `400 Bad Request`:
-  * `type`: `"invalid_request_error"` for inference errors. Prewarm and HTTP gossip JSON extractor rejections, such as malformed JSON, use plain text instead.
+  * `type`: `"invalid_request_error"` on the inference endpoints. Prewarm and HTTP gossip answer malformed JSON with a plain-text body instead.
   * Conditions:
     * Malformed JSON.
-    * An inference request body exceeds `request_body_limit_bytes` or otherwise fails during collection. This applies to fixed-length and streamed bodies over HTTP/1 and h2c; a body exactly at the limit is accepted for further processing.
+    * An inference request body larger than `request_body_limit_bytes`, whether or not it declares its length, or one that cannot be read. A body of exactly `request_body_limit_bytes` is accepted.
     * Invalid `model` values; other parameter validation is delegated to the backend.
     * Missing required fields.
     * `X-Llama-Mesh-Hops` exceeds `max_hops`.
@@ -830,7 +830,11 @@ The proxy uses standard HTTP status codes with the following canonical mappings:
 * `409 Conflict`:
   * Returned by `POST /admin/rebuild-llama` while a rebuild is already in progress. Like prewarm handler errors (`400`, `404`, and `503`), its body is `{"status": "error", "message": "...", ...}` rather than the error envelope. The health probes, including `/readyz` while the node is draining, likewise report `{"status": ..., "message": ...}`.
 * `413 Payload Too Large`:
-  * Administrative prewarm or HTTP gossip JSON exceeds `request_body_limit_bytes`, including streamed bodies without a declared length. These extractor rejections have a plain-text body rather than the error envelope. Inference body collection errors instead return 400 `invalid_request_error`.
+  * Administrative prewarm or HTTP gossip JSON exceeds `request_body_limit_bytes`, including streamed bodies without a declared length. The body is plain text. An inference request body over the limit gets `400` `invalid_request_error` instead.
+* `415 Unsupported Media Type`:
+  * Administrative prewarm or HTTP gossip received a body without `Content-Type: application/json`. The body is plain text. The inference endpoints do not check the content type.
+* `422 Unprocessable Entity`:
+  * HTTP gossip received well-formed JSON that is not a gossip message. The body is plain text.
 * `500 Internal Server Error`:
   * `type`: `"internal_error"`.
   * Conditions:
