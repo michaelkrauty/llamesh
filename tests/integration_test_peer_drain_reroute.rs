@@ -54,8 +54,9 @@ impl Drop for ProxyGroup {
 enum Reply {
     Drain(Value),
     Success,
+    EchoModel,
     Error(StatusCode, &'static str),
-    BrokenBody,
+    BrokenBody(StatusCode),
 }
 
 struct Peer {
@@ -132,6 +133,9 @@ impl Peer {
                             .header("content-type", "application/json")
                             .body(Body::from(json!({"served_by": id}).to_string()))
                             .unwrap(),
+                        Reply::EchoModel => Response::new(Body::from(
+                            json!({"model": request["model"]}).to_string(),
+                        )),
                         Reply::Error(status, kind) => Response::builder()
                             .status(status)
                             .header("content-type", "application/json")
@@ -139,7 +143,7 @@ impl Peer {
                                 json!({"error": {"type": kind, "message": "fixture"}}).to_string(),
                             ))
                             .unwrap(),
-                        Reply::BrokenBody => {
+                        Reply::BrokenBody(status) => {
                             // A real incomplete HTTP body, not a complete malformed drain.
                             let chunks = futures::stream::unfold(false, |sent| async move {
                                 if sent {
@@ -150,7 +154,7 @@ impl Peer {
                                 }
                             });
                             Response::builder()
-                                .status(503)
+                                .status(status)
                                 .body(Body::from_stream(chunks))
                                 .unwrap()
                         }
@@ -733,6 +737,95 @@ async fn known_and_unknown_models_reroute_draining_peer_without_a_wake() {
 }
 
 #[tokio::test]
+async fn failing_peer_is_passed_over_for_a_healthy_one_without_a_wake() {
+    for local in [Local::Unknown, Local::KnownUnavailable] {
+        for reply in [
+            Reply::Error(StatusCode::SERVICE_UNAVAILABLE, "queue_full"),
+            Reply::BrokenBody(StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let failing = Peer::start("failing-b", reply).await;
+            let healthy = Peer::start("healthy-c", Reply::Success).await;
+            let harness = Harness::start(local, 5000).await;
+            harness.advertise(&failing, 0).await;
+            harness.advertise(&healthy, 1).await;
+            let response = tokio::time::timeout(Duration::from_secs(2), harness.chat(false, false))
+                .await
+                .expect("failover waited for a capacity wake");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!((failing.hits(), healthy.hits()), (1, 1));
+            harness.clean_metrics(1, 0).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn wake_during_an_attempt_gives_the_same_peer_another_round() {
+    for local in [Local::Unknown, Local::KnownUnavailable] {
+        for reply in [
+            Reply::Error(StatusCode::SERVICE_UNAVAILABLE, "queue_full"),
+            Reply::Drain(json!("only-b")),
+        ] {
+            let peer = Peer::start_gated("only-b", reply).await;
+            let harness = Harness::start(local, 1500).await;
+            harness.advertise(&peer, 0).await;
+            let wake = async {
+                wait_until(async || peer.hits() == 1, "peer was not tried").await;
+                harness.advertise(&peer, 0).await;
+                peer.release();
+            };
+            let (response, ()) = tokio::join!(harness.chat(false, false), wake);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"]["type"],
+                "queue_timeout"
+            );
+            assert_eq!(peer.hits(), 2);
+            harness.clean_metrics(1, 1).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_result_is_not_generated_again() {
+    for local in [Local::Unknown, Local::KnownUnavailable] {
+        let broken = Peer::start("broken-b", Reply::BrokenBody(StatusCode::OK)).await;
+        let healthy = Peer::start("healthy-c", Reply::Success).await;
+        let harness = Harness::start(local, 5000).await;
+        harness.advertise(&broken, 0).await;
+        harness.advertise(&healthy, 1).await;
+        let response = harness.chat(false, false).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["type"],
+            "upstream_error"
+        );
+        assert_eq!((broken.hits(), healthy.hits()), (1, 0));
+        harness.clean_metrics(1, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn omitted_model_is_forwarded_as_the_receiving_nodes_default() {
+    for local in [Local::Unknown, Local::KnownUnavailable] {
+        let peer = Peer::start("echo-b", Reply::EchoModel).await;
+        let harness = Harness::start(local, 5000).await;
+        harness.advertise(&peer, 0).await;
+        let response = harness
+            .client
+            .post(format!("{}/v1/chat/completions", harness.base))
+            .json(&json!({"messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"model": MODEL})
+        );
+    }
+}
+
+#[tokio::test]
 async fn draining_peer_reselects_local_without_an_http_self_forward() {
     for stream in [false, true] {
         let peer = Peer::start("draining-b", Reply::Drain(json!("draining-b"))).await;
@@ -835,6 +928,25 @@ async fn actual_spawn_failure_fallback_reroutes_drain_then_succeeds_once() {
 }
 
 #[tokio::test]
+async fn actual_spawn_failure_fallback_tries_the_next_peer_after_an_unreachable_one() {
+    let unreachable = Peer::start("unreachable-b", Reply::Success).await;
+    unreachable.task.abort();
+    let healthy = Peer::start("healthy-c", Reply::Success).await;
+    let harness = Harness::start(Local::StartupFailure, 20000).await;
+    harness.advertise(&unreachable, 0).await;
+    harness.advertise(&healthy, 1).await;
+    let (response, ()) = tokio::join!(
+        harness.chat(false, true),
+        harness.finish_failed_startups(&unreachable)
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(healthy.hits(), 1);
+    let log = std::fs::read_to_string(&harness.proxy.log).unwrap();
+    assert_eq!(log.matches("Peer fallback also failed").count(), 1);
+    harness.clean_metrics(1, 0).await;
+}
+
+#[tokio::test]
 async fn actual_spawn_failure_fallback_preserves_exhaustion_and_error_policies() {
     for (reply, expected_status, expected_type) in [
         (
@@ -852,7 +964,16 @@ async fn actual_spawn_failure_fallback_preserves_exhaustion_and_error_policies()
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
         ),
-        (Reply::BrokenBody, StatusCode::BAD_GATEWAY, "upstream_error"),
+        (
+            Reply::BrokenBody(StatusCode::SERVICE_UNAVAILABLE),
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+        ),
+        (
+            Reply::BrokenBody(StatusCode::OK),
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+        ),
     ] {
         let peer = Peer::start_gated("fallback-b", reply).await;
         let harness = Harness::start(Local::StartupFailure, 20000).await;

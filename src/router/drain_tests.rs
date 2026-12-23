@@ -8,6 +8,10 @@ use crate::node_state::PeerState;
 use std::collections::HashSet;
 
 async fn state(backoff_ms: u64) -> NodeState {
+    state_with(backoff_ms, 0, Cookbook { models: vec![] }).await
+}
+
+async fn state_with(backoff_ms: u64, probe_interval_ms: u64, cookbook: Cookbook) -> NodeState {
     let mut config: NodeConfig = serde_yaml::from_str(
         r#"
 node_id: local
@@ -32,7 +36,6 @@ cluster:
   circuit_breaker:
     failure_threshold: 2
     success_threshold: 2
-    half_open_probe_interval_ms: 0
 http:
   request_body_limit_bytes: 1024
   idle_timeout_seconds: 60
@@ -41,10 +44,18 @@ http:
     .unwrap();
     config.cluster.circuit_breaker.open_duration_base_ms = backoff_ms;
     config.cluster.circuit_breaker.open_duration_max_ms = backoff_ms;
+    config.cluster.circuit_breaker.half_open_probe_interval_ms = probe_interval_ms;
     let build_manager = BuildManager::new(config.llama_cpp.clone());
-    NodeState::new(config, Cookbook { models: vec![] }, build_manager)
+    NodeState::new(config, cookbook, build_manager)
         .await
         .unwrap()
+}
+
+fn claim_probe(state: &NodeState, peer_id: &str) -> Option<u64> {
+    match state.circuit_breaker.try_claim_dispatch_sync(peer_id) {
+        DispatchDecision::Admit { probe_epoch } if probe_epoch.is_some() => probe_epoch,
+        decision => panic!("expected a recovery probe, got {decision:?}"),
+    }
 }
 
 fn response(status: u16, body: &str) -> BufferedPeerResponse {
@@ -177,7 +188,7 @@ async fn complete_peer_response_classifier_requires_exact_drain_attribution() {
         let state = state(60_000).await;
         let original = response(status, body);
         let outcome =
-            classify_buffered_peer_response(&state, "peer", false, response(status, body)).await;
+            classify_buffered_peer_response(&state, "peer", None, response(status, body)).await;
         match (expected, outcome) {
             ("drain", ForwardOutcome::Draining) => {}
             ("surface", ForwardOutcome::Surface(actual)) => assert_preserved(actual, &original),
@@ -222,24 +233,22 @@ async fn complete_drain_responses_leave_breaker_and_peer_table_unchanged() {
         for stage in ["near-open", "open", "half-open"] {
             let state = state(if stage == "open" { 60_000 } else { 0 }).await;
             insert_peer(&state, "peer", 7).await;
-            state.circuit_breaker.record_failure("peer", false).await;
-            let probe_ticket = if stage == "near-open" {
-                false
+            state.circuit_breaker.record_failure("peer", None).await;
+            let probe_epoch = if stage == "near-open" {
+                None
             } else {
-                state.circuit_breaker.record_failure("peer", false).await;
+                state.circuit_breaker.record_failure("peer", None).await;
+                // An open circuit may still receive a late pre-open response.
+                let mut claimed = None;
                 if stage == "half-open" {
-                    assert_eq!(
-                        state.circuit_breaker.try_claim_dispatch_sync("peer"),
-                        DispatchDecision::Admit { probe_ticket: true }
-                    );
-                    assert!(state.circuit_breaker.record_success("peer", true).await);
+                    claimed = claim_probe(&state, "peer");
+                    assert!(state.circuit_breaker.record_success("peer", claimed).await);
                     assert_eq!(
                         state.circuit_breaker.get_state("peer").await,
                         CircuitState::HalfOpen
                     );
                 }
-                // An open circuit may still receive a late pre-open response.
-                stage == "half-open"
+                claimed
             };
             let before = state.circuit_breaker.get_all_states().await;
             let peers_before = serde_json::to_value(&*state.peers.read().await).unwrap();
@@ -247,7 +256,7 @@ async fn complete_drain_responses_leave_breaker_and_peer_table_unchanged() {
                 let outcome = classify_buffered_peer_response(
                     &state,
                     "peer",
-                    probe_ticket,
+                    probe_epoch,
                     response(503, body),
                 )
                 .await;
@@ -271,7 +280,7 @@ async fn complete_drain_responses_leave_breaker_and_peer_table_unchanged() {
             );
             if stage == "near-open" {
                 // No hidden success reset: the next ordinary failure must open.
-                state.circuit_breaker.record_failure("peer", false).await;
+                state.circuit_breaker.record_failure("peer", None).await;
                 assert_eq!(
                     state.circuit_breaker.get_state("peer").await,
                     CircuitState::Open
@@ -298,7 +307,7 @@ async fn classified_drains_exclude_each_peer_once_despite_fresh_ready_advertisem
             serde_json::json!({"error":{"type":"draining", "origin_node_id":selected.node_id}})
                 .to_string();
         assert!(matches!(
-            classify_buffered_peer_response(&state, &selected.node_id, false, response(503, &body))
+            classify_buffered_peer_response(&state, &selected.node_id, None, response(503, &body))
                 .await,
             ForwardOutcome::Draining
         ));
@@ -313,7 +322,7 @@ async fn classified_drains_exclude_each_peer_once_despite_fresh_ready_advertisem
     assert_eq!(last.node_id, "last");
     let body = "{\"choices\":[]}";
     let ForwardOutcome::Surface(actual) =
-        classify_buffered_peer_response(&state, &last.node_id, false, response(200, body)).await
+        classify_buffered_peer_response(&state, &last.node_id, None, response(200, body)).await
     else {
         panic!("success must surface")
     };
@@ -339,12 +348,12 @@ async fn drain_lookalikes_and_other_errors_keep_normal_status_accounting() {
         (503, "malformed JSON"),
     ] {
         let state = state(60_000).await;
-        state.circuit_breaker.record_failure("peer", false).await;
+        state.circuit_breaker.record_failure("peer", None).await;
         assert_eq!(
             state.circuit_breaker.get_state("peer").await,
             CircuitState::Closed
         );
-        classify_buffered_peer_response(&state, "peer", false, response(status, body)).await;
+        classify_buffered_peer_response(&state, "peer", None, response(status, body)).await;
         assert_eq!(
             state.circuit_breaker.get_state("peer").await,
             CircuitState::Open,
@@ -354,20 +363,20 @@ async fn drain_lookalikes_and_other_errors_keep_normal_status_accounting() {
     // Drain-shaped successful content is still a success and clears previous
     // consecutive failures; the body cannot confer drain semantics on a 200.
     let state = state(60_000).await;
-    state.circuit_breaker.record_failure("peer", false).await;
+    state.circuit_breaker.record_failure("peer", None).await;
     let body = r#"{"error":{"type":"draining","origin_node_id":"peer"}}"#;
     let ForwardOutcome::Surface(actual) =
-        classify_buffered_peer_response(&state, "peer", false, response(200, body)).await
+        classify_buffered_peer_response(&state, "peer", None, response(200, body)).await
     else {
         panic!("200 must surface")
     };
     assert_preserved(actual, &response(200, body));
-    state.circuit_breaker.record_failure("peer", false).await;
+    state.circuit_breaker.record_failure("peer", None).await;
     assert_eq!(
         state.circuit_breaker.get_state("peer").await,
         CircuitState::Closed
     );
-    state.circuit_breaker.record_failure("peer", false).await;
+    state.circuit_breaker.record_failure("peer", None).await;
     assert_eq!(
         state.circuit_breaker.get_state("peer").await,
         CircuitState::Open
@@ -446,7 +455,7 @@ async fn classified_drain_exhaustion_wait_uses_remaining_original_queue_budget()
         let body = serde_json::json!({"error":{"type":"draining", "origin_node_id":peer.node_id}})
             .to_string();
         assert!(matches!(
-            classify_buffered_peer_response(&state, &peer.node_id, false, response(503, &body))
+            classify_buffered_peer_response(&state, &peer.node_id, None, response(503, &body))
                 .await,
             ForwardOutcome::Draining
         ));
@@ -552,11 +561,11 @@ async fn http_adapter_buffers_requested_stream_errors_before_classifying_drain()
             ),
         ] {
             let state = state(60_000).await;
-            state.circuit_breaker.record_failure("peer", false).await;
+            state.circuit_breaker.record_failure("peer", None).await;
             let result = classify_peer_response(
                 &state,
                 "peer",
-                false,
+                None,
                 http_peer_response(body, true, 503),
                 stream_requested,
             )
@@ -573,7 +582,7 @@ async fn http_adapter_buffers_requested_stream_errors_before_classifying_drain()
                 state.circuit_breaker.get_state("peer").await,
                 CircuitState::Closed
             );
-            state.circuit_breaker.record_failure("peer", false).await;
+            state.circuit_breaker.record_failure("peer", None).await;
             assert_eq!(
                 state.circuit_breaker.get_state("peer").await,
                 CircuitState::Open
@@ -590,7 +599,7 @@ async fn http_adapter_incomplete_drain_body_is_transport_failure_counted_once() 
         let result = classify_peer_response(
             &state,
             "peer",
-            false,
+            None,
             http_peer_response(body, false, 503),
             stream_requested,
         )
@@ -610,7 +619,7 @@ async fn http_adapter_incomplete_drain_body_is_transport_failure_counted_once() 
             state.circuit_breaker.get_state("peer").await,
             CircuitState::Closed
         );
-        state.circuit_breaker.record_failure("peer", false).await;
+        state.circuit_breaker.record_failure("peer", None).await;
         assert_eq!(
             state.circuit_breaker.get_state("peer").await,
             CircuitState::Open
@@ -619,14 +628,100 @@ async fn http_adapter_incomplete_drain_body_is_transport_failure_counted_once() 
 }
 
 #[tokio::test]
+async fn http_adapter_incomplete_result_is_terminal_and_counted_once() {
+    for status in [200, 400] {
+        let state = state(60_000).await;
+        let result = classify_peer_response(
+            &state,
+            "peer",
+            None,
+            http_peer_response("{}", false, status),
+            false,
+        )
+        .await;
+        let ForwardOutcome::BodyReadFailed(error) = result else {
+            panic!("a peer that answered {status} must not be sent the request again")
+        };
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.error.type_, "upstream_error");
+        assert_eq!(
+            state.circuit_breaker.get_state("peer").await,
+            CircuitState::Closed
+        );
+        state.circuit_breaker.record_failure("peer", None).await;
+        assert_eq!(
+            state.circuit_breaker.get_state("peer").await,
+            CircuitState::Open
+        );
+    }
+}
+
+#[tokio::test]
+async fn streaming_headers_do_not_clear_counted_failures() {
+    let state = state(60_000).await;
+    state.circuit_breaker.record_failure("peer", None).await;
+    let result = classify_peer_response(
+        &state,
+        "peer",
+        None,
+        http_peer_response("data: {}\n\n", false, 200),
+        true,
+    )
+    .await;
+    assert!(matches!(result, ForwardOutcome::StreamingSurface(_)));
+    state.circuit_breaker.record_failure("peer", None).await;
+    assert_eq!(
+        state.circuit_breaker.get_state("peer").await,
+        CircuitState::Open
+    );
+}
+
+#[tokio::test]
+async fn peers_with_taken_probe_slots_are_each_denied_once_before_waiting() {
+    let known: Cookbook = serde_yaml::from_str(
+        r#"
+models:
+  - name: remote
+    profiles:
+      - id: default
+        model_path: fixture.gguf
+        idle_timeout_seconds: 60
+"#,
+    )
+    .unwrap();
+    for cookbook in [Cookbook { models: vec![] }, known] {
+        let capture = crate::test_support::capture_logs(tracing::Level::DEBUG);
+        let state = Arc::new(state_with(0, 60_000, cookbook).await);
+        for (queue, peer_id) in ["first", "second"].into_iter().enumerate() {
+            insert_peer(&state, peer_id, queue).await;
+            for _ in 0..2 {
+                state.circuit_breaker.record_failure(peer_id, None).await;
+            }
+            claim_probe(&state, peer_id);
+        }
+        let request = Request::post("/v1/chat/completions")
+            .body(Body::from(r#"{"model":"remote"}"#))
+            .unwrap();
+        // The request has no deadline of its own: it must still be waiting.
+        timeout(
+            Duration::from_millis(200),
+            route_request(State(state), None, request),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            capture.contents().matches("forward_probe_denied").count(),
+            2
+        );
+    }
+}
+
+#[tokio::test]
 async fn http_adapter_successful_stream_keeps_body_lazy_and_preserves_shape() {
     let state = state(0).await;
-    state.circuit_breaker.record_failure("peer", false).await;
-    state.circuit_breaker.record_failure("peer", false).await;
-    assert_eq!(
-        state.circuit_breaker.try_claim_dispatch_sync("peer"),
-        DispatchDecision::Admit { probe_ticket: true }
-    );
+    state.circuit_breaker.record_failure("peer", None).await;
+    state.circuit_breaker.record_failure("peer", None).await;
+    let probe_epoch = claim_probe(&state, "peer");
     let polls = Arc::new(AtomicUsize::new(0));
     let body_polls = polls.clone();
     let payload = "data: {\"choices\":[]}\n\ndata: [DONE]\n\n";
@@ -643,7 +738,7 @@ async fn http_adapter_successful_stream_keeps_body_lazy_and_preserves_shape() {
     let result = classify_peer_response(
         &state,
         "peer",
-        true,
+        probe_epoch,
         PeerResponse::Http(reqwest::Response::from(http)),
         true,
     )
@@ -671,7 +766,7 @@ pub(super) async fn is_healable_error_body(body: &[u8]) -> bool {
         classify_buffered_peer_response(
             &state,
             "peer",
-            false,
+            None,
             BufferedPeerResponse {
                 status: StatusCode::SERVICE_UNAVAILABLE,
                 headers: HeaderMap::new(),

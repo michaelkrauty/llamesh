@@ -149,6 +149,28 @@ async fn wait_for_capacity_or_disconnect(
     }
 }
 
+/// Wait until another round of node selection is worthwhile. After a denied
+/// probe the wait also ends at the next probe deadline, since a probe slot
+/// frees by time passing, not only by capacity events.
+async fn wait_for_retry(
+    state: &NodeState,
+    probe_denied: bool,
+    capacity_wait: impl std::future::Future<Output = Result<(), AppError>>,
+) -> Result<(), AppError> {
+    if !probe_denied {
+        return capacity_wait.await;
+    }
+    let probe_interval = state
+        .config
+        .cluster
+        .circuit_breaker
+        .half_open_probe_interval_ms
+        .max(250);
+    timeout(Duration::from_millis(probe_interval), capacity_wait)
+        .await
+        .unwrap_or(Ok(()))
+}
+
 /// Check before selection and dispatch, including retries that never wait.
 fn routing_preflight(
     state: &NodeState,
@@ -305,16 +327,16 @@ async fn record_peer_status(
     state: &NodeState,
     peer_id: &str,
     status: StatusCode,
-    probe_ticket: bool,
+    probe_epoch: Option<u64>,
 ) {
     if peer_status_is_failure(status) {
         state
             .circuit_breaker
-            .record_failure(peer_id, probe_ticket)
+            .record_failure(peer_id, probe_epoch)
             .await;
     } else if state
         .circuit_breaker
-        .record_success(peer_id, probe_ticket)
+        .record_success(peer_id, probe_epoch)
         .await
     {
         // The circuit just advanced toward recovery. Wake routing loops that
@@ -360,14 +382,17 @@ enum ForwardOutcome {
         response: BufferedPeerResponse,
     },
     /// The immediate peer generated a complete attributed drain rejection.
-    /// Exclude it for this request and select again without a capacity wait.
+    /// Exclude it for this round and select again without a capacity wait.
     Draining,
     /// Peer transport failed (network error, handshake, etc.). Caller should
     /// record a circuit-breaker failure and may retry.
     Transport(AppError),
+    /// The peer answered with a result, but its body could not be read. The
+    /// generation may have run, so the caller must not send it again.
+    BodyReadFailed(AppError),
     /// The circuit breaker declined to admit this request: the peer's
     /// circuit is recovering and the probe slot for this interval is taken.
-    /// Not a peer failure — the caller should wait for capacity and retry.
+    /// Not a peer failure — the caller should try another node.
     ProbeDenied,
 }
 
@@ -383,11 +408,11 @@ async fn attempt_peer_forward(
     // Circuit-breaker admission happens here, at the commit point, rather
     // than during candidate filtering: filtering scans peers that are never
     // dispatched to, and must not burn a recovering peer's probe slot. The
-    // returned probe ticket attributes THIS dispatch's result; every
+    // returned probe epoch attributes THIS dispatch's result; every
     // success/failure recording below carries it, and the dispatch loops do
     // not record outcomes themselves.
-    let probe_ticket = match state.circuit_breaker.try_claim_dispatch_sync(peer_id) {
-        crate::circuit_breaker::DispatchDecision::Admit { probe_ticket } => probe_ticket,
+    let probe_epoch = match state.circuit_breaker.try_claim_dispatch_sync(peer_id) {
+        crate::circuit_breaker::DispatchDecision::Admit { probe_epoch } => probe_epoch,
         crate::circuit_breaker::DispatchDecision::Deny => return ForwardOutcome::ProbeDenied,
     };
     let resp = match send_peer_request(state, request, response_streaming).await {
@@ -395,19 +420,19 @@ async fn attempt_peer_forward(
         Err(e) => {
             state
                 .circuit_breaker
-                .record_failure(peer_id, probe_ticket)
+                .record_failure(peer_id, probe_epoch)
                 .await;
             return ForwardOutcome::Transport(e);
         }
     };
 
-    classify_peer_response(state, peer_id, probe_ticket, resp, response_streaming).await
+    classify_peer_response(state, peer_id, probe_epoch, resp, response_streaming).await
 }
 
 async fn classify_peer_response(
     state: &NodeState,
     peer_id: &str,
-    probe_ticket: bool,
+    probe_epoch: Option<u64>,
     resp: PeerResponse,
     response_streaming: bool,
 ) -> ForwardOutcome {
@@ -419,79 +444,70 @@ async fn classify_peer_response(
     // Pass through streaming successful responses without buffering. A 5xx
     // never opens a stream because the peer commits to its response shape
     // before opening one — error responses are always non-streaming JSON.
-    // Streaming successes are recorded WITHOUT the probe ticket: only the
-    // headers have arrived, the stream can still fail mid-body, and a stream
-    // failure is never recorded — so headers alone must not drive a
-    // recovering circuit toward closed. Recovery is carried by non-streaming
-    // probes and the gossip prober instead.
+    // Streaming successes are not recorded: only the headers have arrived,
+    // the stream can still fail mid-body, and a stream failure is never
+    // recorded — so headers alone must neither drive a recovering circuit
+    // toward closed nor clear the failures counted by a closed one.
+    // Non-streaming responses and the gossip prober do both instead.
     if response_streaming && status.is_success() {
-        record_peer_status(state, peer_id, status, false).await;
         return ForwardOutcome::StreamingSurface(resp);
     }
 
     // For non-streaming or any error response, buffer the body so we can
     // either inspect it (for healing) or hand it to the client.
-    let (status, response_headers, body_bytes) = match resp {
+    let (headers, body) = match resp {
         PeerResponse::Http(r) => {
             let headers = r.headers().clone();
-            let bytes = match r.bytes().await {
-                Ok(b) => b,
-                Err(e) => {
-                    state
-                        .circuit_breaker
-                        .record_failure(peer_id, probe_ticket)
-                        .await;
-                    return ForwardOutcome::Transport(AppError::new(
-                        StatusCode::BAD_GATEWAY,
-                        format!(
-                            "Failed to read peer response body from {peer_id}: {}",
-                            error_chain(&e)
-                        ),
-                        "peer_body_read_failed",
-                    ));
-                }
-            };
-            (status, headers, bytes)
+            let body = r.bytes().await.map_err(|e| {
+                format!(
+                    "Failed to read peer response body from {peer_id}: {}",
+                    error_chain(&e)
+                )
+            });
+            (headers, body)
         }
-        PeerResponse::Noise {
-            status,
-            headers,
-            body,
-        } => {
-            let body = *body;
-            let bytes = match body
+        PeerResponse::Noise { headers, body, .. } => {
+            let body = (*body)
                 .map(|chunk| chunk.map_err(|e| std::io::Error::other(error_chain(&e))))
                 .try_fold(Vec::new(), |mut acc, chunk| async move {
                     acc.extend_from_slice(&chunk);
                     Ok(acc)
                 })
                 .await
-            {
-                Ok(b) => Bytes::from(b),
-                Err(e) => {
-                    state
-                        .circuit_breaker
-                        .record_failure(peer_id, probe_ticket)
-                        .await;
-                    return ForwardOutcome::Transport(AppError::new(
-                        StatusCode::BAD_GATEWAY,
-                        format!("Failed to read Noise peer response body from {peer_id}: {e}"),
-                        "peer_body_read_failed",
-                    ));
-                }
+                .map(Bytes::from)
+                .map_err(|e| {
+                    format!("Failed to read Noise peer response body from {peer_id}: {e}")
+                });
+            (headers, body)
+        }
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(message) => {
+            state
+                .circuit_breaker
+                .record_failure(peer_id, probe_epoch)
+                .await;
+            return if status.is_server_error() {
+                ForwardOutcome::Transport(AppError::new(
+                    StatusCode::BAD_GATEWAY,
+                    message,
+                    "peer_body_read_failed",
+                ))
+            } else {
+                ForwardOutcome::BodyReadFailed(AppError::upstream_error(message))
             };
-            (status, headers, bytes)
         }
     };
 
     classify_buffered_peer_response(
         state,
         peer_id,
-        probe_ticket,
+        probe_epoch,
         BufferedPeerResponse {
             status,
-            headers: response_headers,
-            body: body_bytes,
+            headers,
+            body,
         },
     )
     .await
@@ -500,7 +516,7 @@ async fn classify_peer_response(
 async fn classify_buffered_peer_response(
     state: &NodeState,
     peer_id: &str,
-    probe_ticket: bool,
+    probe_epoch: Option<u64>,
     response: BufferedPeerResponse,
 ) -> ForwardOutcome {
     // Only a 5xx can be an attributed drain or a healable saturation error.
@@ -524,7 +540,7 @@ async fn classify_buffered_peer_response(
         }
         return ForwardOutcome::Surface(response);
     }
-    record_peer_status(state, peer_id, response.status, probe_ticket).await;
+    record_peer_status(state, peer_id, response.status, probe_epoch).await;
     if response.status.is_server_error()
         && error_type.is_some_and(|t| HEALABLE_PEER_ERROR_TYPES.contains(&t))
     {
@@ -695,9 +711,9 @@ async fn send_peer_request(
         // Bound silence between peer response body chunks (mirrors the local
         // upstream read timeout) so a stalled peer cannot hold this node's slot.
         // Only for streaming responses: a non-streaming forward buffers the peer
-        // body inside `attempt_peer_forward`, where a read failure is retried
-        // (re-forwarded), so an inactivity abort there would loop rather than
-        // release the slot. A streaming response is surfaced to the client
+        // body inside `attempt_peer_forward`, where an interrupted error body
+        // is retried (re-forwarded), so an inactivity abort there would loop
+        // rather than release the slot. A streaming response is surfaced to the client
         // before its body is read, so an aborted body simply ends the client
         // stream and releases the slot through the normal cleanup path.
         let body_inactivity = (streaming && state.config.upstream_read_timeout_ms > 0)
@@ -1317,8 +1333,13 @@ pub async fn route_request(
         .unwrap_or(false);
     let response_streaming =
         response_streaming_for_endpoint(endpoint_kind, client_stream_requested);
-    let forward_body =
-        request_body_for_endpoint(&json_body, endpoint_kind, client_stream_requested, &bytes);
+    let forward_body = request_body_for_endpoint(
+        json_body,
+        endpoint_kind,
+        client_stream_requested,
+        &model_to_use,
+        &bytes,
+    );
 
     let session_id = parts
         .headers
@@ -1383,7 +1404,13 @@ pub async fn route_request(
             .and_then(|(_, profile)| profile.max_request_duration_ms)
             .unwrap_or(state.config.model_defaults.max_request_duration_ms);
 
-        let mut drained_peers = HashSet::new();
+        // Peers that turned this request away since it last waited. Selection
+        // skips them, so each round tries every candidate at most once; a
+        // wait gives them another chance.
+        let mut excluded_peers = HashSet::new();
+        // Whether a recovering peer's probe slot was ever taken: from then
+        // on, waits also end at the next probe deadline.
+        let mut probe_denied = false;
 
         // A profile whose external upstream is healthy is served by it. When
         // the upstream is unavailable, or fails before the client has been
@@ -1455,27 +1482,22 @@ pub async fn route_request(
             // profile's own limit for one that only its upstream serves here.
             let timeout_ms = request_timeout_ms;
 
-            // Set when a dispatch was probe-denied: the immediate retry
-            // excludes that peer so a healthy alternative is reached without
-            // waiting out the probe interval. Consumed by the next selection.
-            let mut exclude_peer: Option<String> = None;
-            let mut last_probe_denied: Option<String> = None;
             let mut model_was_found = false;
 
+            // Subscribed for a whole round of attempts, so that a
+            // notification during one of them ends the wait that follows.
+            let mut capacity = state.capacity_notify.notified();
             loop {
-                let capacity = state.capacity_notify.notified();
                 routing_preflight(&state, &conn_handle, queue_deadline, &model_to_use, None).map_err(|error| *error)?;
-                let mut selection_exclude = drained_peers.clone();
-                selection_exclude.extend(exclude_peer.take());
                 let Some(peer) = state
-                    .find_peer_for_model(&model_to_use, &selection_exclude)
+                    .find_peer_for_model(&model_to_use, &excluded_peers)
                     .await
                 else {
                     // No peer currently supports this model. Either it really
                     // does not exist anywhere, or every peer that advertises
-                    // it is currently filtered (open circuit, draining,
-                    // not ready). For the latter, wait for cluster state to
-                    // change before giving up.
+                    // it is currently filtered (open circuit, draining, not
+                    // ready, already tried this round). For the latter, wait
+                    // for cluster state to change before giving up.
                     if state.draining.load(Ordering::Relaxed) {
                         state.metrics.inc_errors();
                         return Err(AppError::node_draining(&state.config.node_id));
@@ -1499,30 +1521,9 @@ pub async fn route_request(
                         model = %model_to_use,
                         "All peers advertising model are currently unavailable, waiting for cluster capacity"
                     );
-                    // During a probe-denial episode (the excluded recovering
-                    // peer may be the only one advertising the model) the
-                    // probe slot frees by time passing, so bound the wait by
-                    // the probe deadline instead of relying on a Notify.
-                    if last_probe_denied.is_some() {
-                        let probe_deadline = Duration::from_millis(
-                            state
-                                .config
-                                .cluster
-                                .circuit_breaker
-                                .half_open_probe_interval_ms
-                                .max(250),
-                        );
-                        if let Ok(res) = tokio::time::timeout(
-                            probe_deadline,
-                            wait_for_capacity(capacity),
-                        )
-                        .await
-                        {
-                            res?;
-                        }
-                    } else {
-                        wait_for_capacity(capacity).await?;
-                    }
+                    wait_for_retry(&state, probe_denied, wait_for_capacity(capacity)).await?;
+                    capacity = state.capacity_notify.notified();
+                    excluded_peers.clear();
                     continue;
                 };
 
@@ -1601,30 +1602,21 @@ pub async fn route_request(
                             tokens_counter,
                         ));
                     }
-                    ForwardOutcome::Draining => {
-                        drop(peer_forward_guard);
-                        drained_peers.insert(peer.node_id);
-                        continue;
+                    ForwardOutcome::BodyReadFailed(e) => {
+                        state.metrics.inc_errors();
+                        return Err(e);
                     }
+                    // The other outcomes exclude the peer and select again at
+                    // once, so that another peer serves the request if one
+                    // can. attempt_peer_forward already recorded any failure.
+                    ForwardOutcome::Draining => {}
                     ForwardOutcome::Heal { reason, .. } => {
-                        // peer_forward_guard drops here, releasing this
-                        // attempt's edge-counter slot. The peer's
-                        // circuit-breaker state was already updated inside
-                        // attempt_peer_forward via record_peer_status.
                         info!(
                             event = "forward_heal_wait",
                             peer = %peer.node_id,
                             reason = %reason,
-                            "Peer reported saturation, waiting for cluster capacity"
+                            "Peer reported saturation, trying another node or waiting for cluster capacity"
                         );
-                        drop(peer_forward_guard);
-                        let capacity = state.capacity_notify.notified();
-                        if state.draining.load(Ordering::Relaxed) {
-                            state.metrics.inc_errors();
-                            return Err(AppError::node_draining(&state.config.node_id));
-                        }
-                        wait_for_capacity(capacity).await?;
-                        continue;
                     }
                     ForwardOutcome::ProbeDenied => {
                         tracing::debug!(
@@ -1632,64 +1624,18 @@ pub async fn route_request(
                             peer = %peer.node_id,
                             "Peer circuit recovering and probe slot taken"
                         );
-                        drop(peer_forward_guard);
-                        let repeat =
-                            last_probe_denied.as_deref() == Some(peer.node_id.as_str());
-                        last_probe_denied = Some(peer.node_id.clone());
-                        exclude_peer = Some(peer.node_id.clone());
-                        if repeat {
-                            // Selection keeps landing on this recovering
-                            // peer: park until the next probe deadline. The
-                            // slot frees by time passing, not only by
-                            // capacity events.
-                            let probe_deadline = Duration::from_millis(
-                                state
-                                    .config
-                                    .cluster
-                                    .circuit_breaker
-                                    .half_open_probe_interval_ms
-                                    .max(250),
-                            );
-                            let capacity = state.capacity_notify.notified();
-                            if state.draining.load(Ordering::Relaxed) {
-                                state.metrics.inc_errors();
-                                return Err(AppError::node_draining(&state.config.node_id));
-                            }
-                            if let Ok(res) = tokio::time::timeout(
-                                probe_deadline,
-                                wait_for_capacity(capacity),
-                            )
-                            .await
-                            {
-                                res?;
-                            }
-                        }
-                        // Otherwise retry immediately, excluding this peer,
-                        // so a healthy alternative is reached without delay.
-                        continue;
+                        probe_denied = true;
                     }
                     ForwardOutcome::Transport(e) => {
-                        // The failure was recorded (with this dispatch's
-                        // probe attribution) inside attempt_peer_forward. The
-                        // forwarder retries against any peer that comes back
-                        // online (including this one once its circuit
-                        // resets).
                         warn!(
                             event = "forward_transport_retry",
                             peer = %peer.node_id,
                             error = ?e,
-                            "Peer transport failure, waiting for cluster capacity to retry"
+                            "Peer transport failure, trying another node or waiting for cluster capacity"
                         );
-                        drop(peer_forward_guard);
-                        let capacity = state.capacity_notify.notified();
-                        if state.draining.load(Ordering::Relaxed) {
-                            state.metrics.inc_errors();
-                            return Err(AppError::node_draining(&state.config.node_id));
-                        }
-                        wait_for_capacity(capacity).await?;
-                        continue;
                     }
                 }
+                excluded_peers.insert(peer.node_id);
             }
         }
 
@@ -1730,16 +1676,14 @@ pub async fn route_request(
 
         // Cluster-aware routing: wait for capacity if model exists but no node available
         let forward_headers = build_forward_headers(&parts.headers, current_hops, &request_id);
-        let mut exclude_peer: Option<String> = None;
-        let mut last_probe_denied: Option<String> = None;
+        // Subscribed for a whole round of attempts, so that a notification
+        // during one of them ends the wait that follows.
+        let mut capacity = state.capacity_notify.notified();
         loop {
         let best_node = loop {
-            let capacity = state.capacity_notify.notified();
             routing_preflight(&state, &conn_handle, queue_deadline, &model_name, Some(&hash_metrics)).map_err(|error| *error)?;
-            let mut selection_exclude = drained_peers.clone();
-            selection_exclude.extend(exclude_peer.take());
             if let Some(node) = state
-                .select_best_node(&model_name, &profile, prefer_local, &selection_exclude)
+                .select_best_node(&model_name, &profile, prefer_local, &excluded_peers)
                 .await
             {
                 break node;
@@ -1773,14 +1717,9 @@ pub async fn route_request(
                 profile = %profile.id,
                 "No node available, waiting for cluster capacity"
             );
-            if last_probe_denied.is_some() {
-                let probe_interval = Duration::from_millis(state.config.cluster.circuit_breaker.half_open_probe_interval_ms.max(250));
-                if let Ok(result) = tokio::time::timeout(probe_interval, wait_for_capacity(capacity)).await {
-                    result?;
-                }
-            } else {
-                wait_for_capacity(capacity).await?;
-            }
+            wait_for_retry(&state, probe_denied, wait_for_capacity(capacity)).await?;
+            capacity = state.capacity_notify.notified();
+            excluded_peers.clear();
             // Loop back to retry select_best_node
         };
 
@@ -2044,9 +1983,12 @@ pub async fn route_request(
                     // If local spawning failed repeatedly, try forwarding to a peer
                     // before returning an error to the client.
                     if matches!(e, NodeError::SpawnFailuresExhausted) {
+                        // Peers tried before the local attempts may have
+                        // recovered during them.
+                        excluded_peers.clear();
                         loop {
                             routing_preflight(&state, &conn_handle, queue_deadline, &model_name, Some(&hash_metrics)).map_err(|error| *error)?;
-                            let Some(peer) = state.find_peer_for_model(&model_to_use, &drained_peers).await else {
+                            let Some(peer) = state.find_peer_for_model(&model_to_use, &excluded_peers).await else {
                                 break;
                             };
                             info!(event = "local_spawn_failed_peer_fallback", model = %model_name,
@@ -2066,12 +2008,15 @@ pub async fn route_request(
                                 }, response_streaming),
                             ).await?;
                             let response = match outcome {
-                                ForwardOutcome::Draining => {
-                                    drop(peer_forward_guard);
-                                    drained_peers.insert(peer.node_id);
+                                ForwardOutcome::Draining | ForwardOutcome::ProbeDenied => {
+                                    excluded_peers.insert(peer.node_id);
                                     continue;
                                 }
-                                ForwardOutcome::ProbeDenied => break,
+                                ForwardOutcome::BodyReadFailed(peer_err) => {
+                                    state.metrics.inc_errors();
+                                    hash_metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    return Err(peer_err);
+                                }
                                 ForwardOutcome::Transport(peer_err) => {
                                     if peer_err.error.type_ == "peer_body_read_failed" {
                                         state.metrics.inc_errors();
@@ -2079,7 +2024,8 @@ pub async fn route_request(
                                         return Err(AppError::upstream_error(peer_err.error.message));
                                     }
                                     warn!(peer = %peer.node_id, error = ?peer_err, "Peer fallback also failed");
-                                    break;
+                                    excluded_peers.insert(peer.node_id);
+                                    continue;
                                 }
                                 response => response,
                             };
@@ -2134,9 +2080,9 @@ pub async fn route_request(
             // Remote routing — patient retry loop.
             //
             // The forwarder treats a peer's healable 503 (queue_timeout,
-            // queue_full, no_capacity, ...) as "saturated for now" and waits
-            // for cluster capacity to change before re-selecting and trying
-            // again. This avoids surfacing transient peer saturation to the
+            // queue_full, no_capacity, ...) as "saturated for now": it tries
+            // the other candidates, then waits for cluster capacity to change
+            // before trying again. This avoids surfacing transient peer saturation to the
             // client, which is the inverse of the "patient proxy" intent.
             //
             // Each iteration re-selects via `select_best_node` so that a
@@ -2173,8 +2119,6 @@ pub async fn route_request(
                 )
                 .await?;
 
-                let mut probe_wait_deadline: Option<Duration> = None;
-                let mut skip_wait = false;
                 match outcome {
                     ForwardOutcome::StreamingSurface(resp) => {
                         let tokens_counter = Arc::new(AtomicU64::new(0));
@@ -2230,19 +2174,23 @@ pub async fn route_request(
                             tokens_counter,
                         ));
                     }
-                    ForwardOutcome::Draining => {
-                        drop(peer_forward_guard);
-                        drained_peers.insert(current_node.node_id.clone());
-                        skip_wait = true;
+                    ForwardOutcome::BodyReadFailed(e) => {
+                        state.metrics.inc_errors();
+                        hash_metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
                     }
+                    // The other outcomes exclude the peer and select again at
+                    // once, so that another peer or this node serves the
+                    // request if one can. attempt_peer_forward already
+                    // recorded any failure.
+                    ForwardOutcome::Draining => {}
                     ForwardOutcome::Heal { reason, .. } => {
                         info!(
                             event = "forward_heal_wait",
                             peer = %current_node.node_id,
                             reason = %reason,
-                            "Peer reported saturation, waiting for cluster capacity"
+                            "Peer reported saturation, trying another node or waiting for cluster capacity"
                         );
-                        drop(peer_forward_guard);
                     }
                     ForwardOutcome::ProbeDenied => {
                         tracing::debug!(
@@ -2250,91 +2198,20 @@ pub async fn route_request(
                             peer = %current_node.node_id,
                             "Peer circuit recovering and probe slot taken"
                         );
-                        drop(peer_forward_guard);
-                        let repeat =
-                            last_probe_denied.as_deref() == Some(current_node.node_id.as_str());
-                        last_probe_denied = Some(current_node.node_id.clone());
-                        exclude_peer = Some(current_node.node_id.clone());
-                        if repeat {
-                            // Selection keeps landing on this recovering
-                            // peer: bound the wait below by the next probe
-                            // deadline, since the slot frees by time passing.
-                            probe_wait_deadline = Some(Duration::from_millis(
-                                state
-                                    .config
-                                    .cluster
-                                    .circuit_breaker
-                                    .half_open_probe_interval_ms
-                                    .max(250),
-                            ));
-                        } else {
-                            // First denial: re-select immediately, excluding
-                            // this peer, so a healthy alternative is reached
-                            // without waiting out the probe interval.
-                            skip_wait = true;
-                        }
+                        probe_denied = true;
                     }
                     ForwardOutcome::Transport(e) => {
-                        // Failure already recorded inside attempt_peer_forward
-                        // with this dispatch's probe attribution.
                         warn!(
                             event = "forward_transport_retry",
                             peer = %current_node.node_id,
                             address = %current_node.address,
                             path = %path_and_query,
                             error = ?e,
-                            "Peer forwarding failed, waiting for cluster capacity to retry"
+                            "Peer forwarding failed, trying another node or waiting for cluster capacity"
                         );
-                        drop(peer_forward_guard);
                     }
                 }
-
-                // A drain wakes capacity waiters once, when it begins, so a
-                // wait registered after that could hold the drain open until
-                // the client gave up. Subscribe first, then fail if the drain
-                // has begun; the check after the wait covers a drain that
-                // begins during it.
-                let capacity = state.capacity_notify.notified();
-                if state.draining.load(Ordering::Relaxed) {
-                    state.metrics.inc_errors();
-                    hash_metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    return Err(AppError::node_draining(&state.config.node_id));
-                }
-
-                // Wait for cluster state to change (capacity freed, peer
-                // recovered, gossip update, drain finished) before retrying.
-                // Probe-denied attempts additionally wake at the next probe
-                // deadline, since a probe slot frees by time passing — or
-                // skip the wait entirely on a first denial, to re-select an
-                // alternative peer immediately.
-                if skip_wait {
-                    // fall through to re-selection
-                } else {
-                    match probe_wait_deadline {
-                    Some(deadline) => {
-                        if let Ok(res) = tokio::time::timeout(
-                            deadline,
-                            wait_for_capacity(capacity),
-                        )
-                        .await
-                        {
-                            res?;
-                        }
-                    }
-                    None => {
-                        wait_for_capacity(capacity).await?;
-                    }
-                    }
-                }
-
-                if state.draining.load(Ordering::Relaxed) {
-                    state.metrics.inc_errors();
-                    hash_metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    return Err(AppError::node_draining(&state.config.node_id));
-                }
-
-                // The outer loop can select either a peer or local acquisition.
-                continue;
+                excluded_peers.insert(current_node.node_id);
         }
         }
 
@@ -3023,28 +2900,35 @@ fn response_streaming_for_endpoint(
     client_stream_requested && matches!(endpoint_kind, EndpointKind::Text)
 }
 
+/// The body to send on, which names the model this node resolved: a peer would
+/// substitute its own default for an omitted one. Takes the parsed request so
+/// that it is freed before the request waits for a node.
 fn request_body_for_endpoint(
-    json_body: &Value,
+    json_body: Value,
     endpoint_kind: EndpointKind,
     client_stream_requested: bool,
+    model: &str,
     original: &Bytes,
 ) -> Bytes {
-    if !client_stream_requested
-        || !matches!(
-            endpoint_kind,
-            EndpointKind::Embeddings | EndpointKind::Rerank
-        )
-    {
-        return original.clone();
-    }
-
-    let Some(object) = json_body.as_object() else {
+    let Value::Object(mut object) = json_body else {
         return original.clone();
     };
-
-    let mut sanitized = object.clone();
-    sanitized.remove("stream");
-    serde_json::to_vec(&Value::Object(sanitized))
+    let strip_stream = client_stream_requested
+        && matches!(
+            endpoint_kind,
+            EndpointKind::Embeddings | EndpointKind::Rerank
+        );
+    let add_model = !object.contains_key("model");
+    if !strip_stream && !add_model {
+        return original.clone();
+    }
+    if strip_stream {
+        object.remove("stream");
+    }
+    if add_model {
+        object.insert("model".to_owned(), Value::String(model.to_owned()));
+    }
+    serde_json::to_vec(&object)
         .map(Bytes::from)
         .unwrap_or_else(|_| original.clone())
 }
@@ -3677,12 +3561,39 @@ mod tests {
         });
         let original = Bytes::from(serde_json::to_vec(&body).unwrap());
 
-        let sanitized = request_body_for_endpoint(&body, EndpointKind::Embeddings, true, &original);
+        let sanitized = request_body_for_endpoint(
+            body.clone(),
+            EndpointKind::Embeddings,
+            true,
+            "unused",
+            &original,
+        );
         let sanitized_json: Value = serde_json::from_slice(&sanitized).unwrap();
         assert!(sanitized_json.get("stream").is_none());
 
-        let text_body = request_body_for_endpoint(&body, EndpointKind::Text, true, &original);
+        let text_body =
+            request_body_for_endpoint(body, EndpointKind::Text, true, "unused", &original);
         assert_eq!(text_body, original);
+    }
+
+    #[test]
+    fn test_request_body_names_the_resolved_model_when_omitted() {
+        let body = json!({"input": "hello", "stream": true});
+        let original = Bytes::from(serde_json::to_vec(&body).unwrap());
+        for (kind, expected) in [
+            (
+                EndpointKind::Text,
+                json!({"input": "hello", "stream": true, "model": "resolved:fast"}),
+            ),
+            (
+                EndpointKind::Embeddings,
+                json!({"input": "hello", "model": "resolved:fast"}),
+            ),
+        ] {
+            let sent =
+                request_body_for_endpoint(body.clone(), kind, true, "resolved:fast", &original);
+            assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
+        }
     }
 
     // Compile-time validation of buffer size bounds
