@@ -30,13 +30,13 @@ pub enum CircuitState {
 /// Outcome of a dispatch admission check against a peer's circuit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchDecision {
-    /// Send the request. `probe_ticket` is true when this dispatch is a
+    /// Send the request. `probe_epoch` is set when this dispatch is a
     /// recovery probe for an open/half-open circuit: the caller must pass it
     /// to `record_success`/`record_failure` so the result is attributed to
-    /// this specific dispatch. Results without a ticket never drive
-    /// recovery, which keeps late responses from requests sent before the
-    /// circuit opened from recovering (or re-blocking) a peer.
-    Admit { probe_ticket: bool },
+    /// the opening it probed. Results without the circuit's current epoch
+    /// never drive recovery, which keeps late responses to requests sent
+    /// before the circuit last opened from recovering (or re-blocking) a peer.
+    Admit { probe_epoch: Option<u64> },
     /// Do not send: the circuit is blocking, or the recovery probe slot for
     /// this interval is already taken.
     Deny,
@@ -51,6 +51,9 @@ pub struct PeerCircuit {
     pub last_failure: Option<Instant>,
     pub last_state_change: Instant,
     pub consecutive_opens: u32,
+    /// Identifies the latest open or reopen. Never reused, even by a circuit
+    /// recreated after being forgotten.
+    epoch: u64,
     /// When the circuit last left the closed state. Meaningful only while it
     /// is open or half-open; reopens do not move it.
     opened_at: Instant,
@@ -71,6 +74,7 @@ impl Default for PeerCircuit {
             last_failure: None,
             last_state_change: Instant::now(),
             consecutive_opens: 0,
+            epoch: 0,
             opened_at: Instant::now(),
             created: Instant::now(),
             last_probe_ms: AtomicU64::new(0),
@@ -176,6 +180,7 @@ impl Default for CircuitBreakerConfig {
 pub struct CircuitBreaker {
     circuits: Arc<RwLock<HashMap<String, PeerCircuit>>>,
     config: CircuitBreakerConfig,
+    last_epoch: AtomicU64,
 }
 
 #[allow(dead_code)]
@@ -185,6 +190,7 @@ impl CircuitBreaker {
         Self {
             circuits: Arc::new(RwLock::new(HashMap::new())),
             config,
+            last_epoch: AtomicU64::new(0),
         }
     }
 
@@ -269,42 +275,34 @@ impl CircuitBreaker {
     /// point of committing to send (not while filtering candidates, which
     /// would burn the probe slot on peers that are never dispatched to).
     ///
-    /// Closed circuits always admit (without a probe ticket). Circuits in
+    /// Closed circuits always admit (without a probe epoch). Circuits in
     /// the recovery phase — half-open, or open with backoff elapsed — admit
     /// at most one probe per `half_open_probe_interval_ms` and hand the
-    /// caller the probe ticket for result attribution, so a recovering peer
+    /// caller the probe epoch for result attribution, so a recovering peer
     /// sees a trickle of probes instead of the queued backlog. Like
     /// `should_allow_sync`, this is synchronous and conservatively admits
     /// when the lock is contended.
     pub fn try_claim_dispatch_sync(&self, peer_id: &str) -> DispatchDecision {
         if !self.config.enabled {
-            return DispatchDecision::Admit {
-                probe_ticket: false,
-            };
+            return DispatchDecision::Admit { probe_epoch: None };
         }
 
         let circuits = match self.circuits.try_read() {
             Ok(guard) => guard,
-            Err(_) => {
-                return DispatchDecision::Admit {
-                    probe_ticket: false,
-                }
-            }
+            Err(_) => return DispatchDecision::Admit { probe_epoch: None },
         };
 
         let Some(circuit) = circuits.get(peer_id) else {
-            return DispatchDecision::Admit {
-                probe_ticket: false,
-            };
+            return DispatchDecision::Admit { probe_epoch: None };
         };
 
         match circuit.state {
-            CircuitState::Closed => DispatchDecision::Admit {
-                probe_ticket: false,
-            },
+            CircuitState::Closed => DispatchDecision::Admit { probe_epoch: None },
             CircuitState::HalfOpen => {
                 if circuit.try_claim_probe(self.config.half_open_probe_interval_ms) {
-                    DispatchDecision::Admit { probe_ticket: true }
+                    DispatchDecision::Admit {
+                        probe_epoch: Some(circuit.epoch),
+                    }
                 } else {
                     DispatchDecision::Deny
                 }
@@ -314,7 +312,9 @@ impl CircuitBreaker {
                 if circuit.last_state_change.elapsed() >= backoff
                     && circuit.try_claim_probe(self.config.half_open_probe_interval_ms)
                 {
-                    DispatchDecision::Admit { probe_ticket: true }
+                    DispatchDecision::Admit {
+                        probe_epoch: Some(circuit.epoch),
+                    }
                 } else {
                     DispatchDecision::Deny
                 }
@@ -328,19 +328,19 @@ impl CircuitBreaker {
     /// (open → half-open, or → closed): callers should wake routing waiters
     /// parked on capacity notifications, which may have filtered this peer
     /// out before it recovered.
-    pub async fn record_success(&self, peer_id: &str, probe_ticket: bool) -> bool {
+    pub async fn record_success(&self, peer_id: &str, probe_epoch: Option<u64>) -> bool {
         if !self.config.enabled {
             return false;
         }
 
         let mut circuits = self.circuits.write().await;
         let circuit = circuits.entry(peer_id.to_string()).or_default();
+        let is_current_probe = probe_epoch == Some(circuit.epoch);
 
         match circuit.state {
             CircuitState::HalfOpen => {
-                // Only results from this dispatch's claimed probe count
-                // toward recovery; stale pre-open responses carry no ticket.
-                if !probe_ticket {
+                // Only probes of the current opening count toward recovery.
+                if !is_current_probe {
                     return false;
                 }
                 circuit.success_count += 1;
@@ -359,12 +359,12 @@ impl CircuitBreaker {
                 // The production gate cannot transition state under its read
                 // lock, so a success from a dispatched recovery probe arrives
                 // here while the circuit is still Open — drive the transition
-                // now. The caller-carried ticket is the attribution: with
-                // unlimited request durations, a slow response from a request
-                // sent before the circuit opened can arrive at any time, and
-                // carries no ticket, so it cannot recover a peer nobody has
-                // re-probed.
-                if probe_ticket {
+                // now. The caller-carried epoch is the attribution: with
+                // unlimited request durations, a slow response to a request
+                // or probe sent before the circuit last opened can arrive at
+                // any time, and its missing or older epoch keeps it from
+                // recovering a peer nobody has re-probed.
+                if is_current_probe {
                     circuit.last_state_change = Instant::now();
                     circuit.success_count = 1;
                     if circuit.success_count >= self.config.success_threshold {
@@ -386,15 +386,16 @@ impl CircuitBreaker {
         }
     }
 
-    /// Record a failed request to a peer. `probe_ticket` carries this
+    /// Record a failed request to a peer. `probe_epoch` carries this
     /// dispatch's probe attribution, as in `record_success`.
-    pub async fn record_failure(&self, peer_id: &str, probe_ticket: bool) {
+    pub async fn record_failure(&self, peer_id: &str, probe_epoch: Option<u64>) {
         if !self.config.enabled {
             return;
         }
 
         let mut circuits = self.circuits.write().await;
         let circuit = circuits.entry(peer_id.to_string()).or_default();
+        let is_current_probe = probe_epoch == Some(circuit.epoch);
 
         circuit.failure_count += 1;
         circuit.last_failure = Some(Instant::now());
@@ -407,6 +408,7 @@ impl CircuitBreaker {
                     circuit.last_state_change = Instant::now();
                     circuit.opened_at = circuit.last_state_change;
                     circuit.consecutive_opens += 1;
+                    circuit.epoch = self.next_epoch();
                     circuit.success_count = 0;
                     circuit.reset_probe();
                     // The backoff now in effect: the circuit blocks dispatches
@@ -426,13 +428,14 @@ impl CircuitBreaker {
                 }
             }
             CircuitState::HalfOpen => {
-                // Only a ticketed probe's failure reopens the circuit; a
-                // slow failure from a request sent before the circuit opened
-                // must not re-block a recovering peer.
-                if probe_ticket {
+                // Only a current probe's failure reopens the circuit; a slow
+                // failure of a request or probe sent before the circuit last
+                // opened must not re-block a recovering peer.
+                if is_current_probe {
                     circuit.state = CircuitState::Open;
                     circuit.last_state_change = Instant::now();
                     circuit.consecutive_opens += 1;
+                    circuit.epoch = self.next_epoch();
                     circuit.success_count = 0;
                     circuit.reset_probe();
                     let backoff_ms = self
@@ -459,16 +462,18 @@ impl CircuitBreaker {
                 }
             }
             CircuitState::Open => {
-                // A failure from a ticketed recovery probe restarts the block
+                // A failure of a current recovery probe restarts the block
                 // window with escalated backoff. Without this, the first
                 // backoff expiry permanently un-gates a still-failing peer,
                 // since nothing ever moves `last_state_change` forward again.
-                // The ticket requirement keeps stale failures — slow
-                // requests sent before the circuit opened — from escalating
-                // a window nobody has re-probed.
-                if probe_ticket {
+                // Reopening starts a new epoch, so stale failures — slow
+                // requests sent before the circuit opened, or other probes
+                // of the opening that just failed — cannot escalate a window
+                // nobody has re-probed.
+                if is_current_probe {
                     circuit.last_state_change = Instant::now();
                     circuit.consecutive_opens += 1;
+                    circuit.epoch = self.next_epoch();
                     circuit.success_count = 0;
                     circuit.reset_probe();
                     let backoff_ms = self
@@ -510,6 +515,10 @@ impl CircuitBreaker {
     pub async fn get_all_states(&self) -> HashMap<String, CircuitState> {
         let circuits = self.circuits.read().await;
         circuits.iter().map(|(k, v)| (k.clone(), v.state)).collect()
+    }
+
+    fn next_epoch(&self) -> u64 {
+        self.last_epoch.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Calculate backoff duration based on consecutive opens
@@ -599,16 +608,87 @@ impl CircuitBreaker {
 mod tests {
     use super::*;
 
+    /// The epoch a probe claimed now would carry.
+    fn current_epoch(cb: &CircuitBreaker, peer_id: &str) -> Option<u64> {
+        Some(cb.circuits.try_read().unwrap()[peer_id].epoch)
+    }
+
+    fn claim_probe(cb: &CircuitBreaker, peer_id: &str) -> Option<u64> {
+        match cb.try_claim_dispatch_sync(peer_id) {
+            DispatchDecision::Admit { probe_epoch } if probe_epoch.is_some() => probe_epoch,
+            decision => panic!("expected a recovery probe, got {decision:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn results_of_earlier_probes_do_not_affect_a_reopened_circuit() {
+        for half_open in [false, true] {
+            let cb = CircuitBreaker::new(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: if half_open { 2 } else { 1 },
+                open_duration_base_ms: 0,
+                half_open_probe_interval_ms: 0,
+                ..Default::default()
+            });
+            let consecutive_opens =
+                |cb: &CircuitBreaker| cb.circuits.try_read().unwrap()["p"].consecutive_opens;
+
+            cb.record_failure("p", None).await;
+            let (slow, overlapping, failed) = (
+                claim_probe(&cb, "p"),
+                claim_probe(&cb, "p"),
+                claim_probe(&cb, "p"),
+            );
+            if half_open {
+                assert!(cb.record_success("p", claim_probe(&cb, "p")).await);
+                assert_eq!(cb.get_state("p").await, CircuitState::HalfOpen);
+            }
+            cb.record_failure("p", failed).await;
+            assert_eq!(cb.get_state("p").await, CircuitState::Open);
+            assert_eq!(consecutive_opens(&cb), 2);
+
+            cb.record_failure("p", overlapping).await;
+            assert_eq!(consecutive_opens(&cb), 2, "one episode escalates once");
+            assert!(!cb.record_success("p", slow).await);
+            assert_eq!(cb.get_state("p").await, CircuitState::Open);
+
+            // A probe of the current opening still drives recovery, and a
+            // stale failure cannot undo its progress.
+            assert!(cb.record_success("p", claim_probe(&cb, "p")).await);
+            if half_open {
+                cb.record_failure("p", overlapping).await;
+                assert_eq!(cb.get_state("p").await, CircuitState::HalfOpen);
+            } else {
+                assert_eq!(cb.get_state("p").await, CircuitState::Closed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_epochs_are_not_reused_after_a_circuit_is_forgotten() {
+        let cb = CircuitBreaker::new(CircuitBreakerConfig {
+            failure_threshold: 1,
+            open_duration_base_ms: 0,
+            ..Default::default()
+        });
+        cb.record_failure("p", None).await;
+        let stale = claim_probe(&cb, "p");
+        cb.forget(["p"]).await;
+        cb.record_failure("p", None).await;
+        assert!(!cb.record_success("p", stale).await);
+        assert_eq!(cb.get_state("p").await, CircuitState::Open);
+    }
+
     #[tokio::test]
     async fn test_forget_removes_only_named_keys() {
         let cb = CircuitBreaker::new(CircuitBreakerConfig {
             failure_threshold: 1,
             ..Default::default()
         });
-        cb.record_failure("remove-open", false).await;
-        cb.record_success("remove-closed", false).await;
-        cb.record_failure("keep-open", false).await;
-        cb.record_success("keep-closed", false).await;
+        cb.record_failure("remove-open", None).await;
+        cb.record_success("remove-closed", None).await;
+        cb.record_failure("keep-open", None).await;
+        cb.record_success("keep-closed", None).await;
 
         assert_eq!(
             cb.forget(["remove-open", "remove-closed", "remove-open", "unknown"])
@@ -639,11 +719,11 @@ mod tests {
         };
         let cb = CircuitBreaker::new(config);
 
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
         assert!(cb.should_allow("peer-1").await); // Still closed
 
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::Open);
         assert!(!cb.should_allow("peer-1").await); // Now blocked
     }
@@ -656,12 +736,12 @@ mod tests {
         };
         let cb = CircuitBreaker::new(config);
 
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
-        cb.record_success("peer-1", false).await; // Reset
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_success("peer-1", None).await; // Reset
 
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
         assert!(cb.should_allow("peer-1").await); // Still closed (only 2 failures)
     }
 
@@ -674,9 +754,9 @@ mod tests {
         };
         let cb = CircuitBreaker::new(config);
 
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
 
         // Should still allow even after many failures
         assert!(cb.should_allow("peer-1").await);
@@ -730,8 +810,8 @@ mod tests {
         let cb = CircuitBreaker::new(config);
 
         // Open the circuit
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::Open);
 
         // Wait for backoff and trigger half-open
@@ -739,11 +819,13 @@ mod tests {
         assert!(cb.should_allow("peer-1").await); // Transitions to HalfOpen, claims probe
         assert_eq!(cb.get_state("peer-1").await, CircuitState::HalfOpen);
 
-        // Ticketed probe successes in half-open close the circuit
-        cb.record_success("peer-1", true).await;
+        // Current probe successes in half-open close the circuit
+        cb.record_success("peer-1", current_epoch(&cb, "peer-1"))
+            .await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::HalfOpen);
         assert!(cb.should_allow("peer-1").await); // admit the next probe
-        cb.record_success("peer-1", true).await;
+        cb.record_success("peer-1", current_epoch(&cb, "peer-1"))
+            .await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::Closed);
     }
 
@@ -758,8 +840,8 @@ mod tests {
         let cb = CircuitBreaker::new(config);
 
         // Open the circuit
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::Open);
 
         // Wait and transition to half-open
@@ -767,8 +849,9 @@ mod tests {
         cb.should_allow("peer-1").await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::HalfOpen);
 
-        // Ticketed probe failure in half-open reopens circuit
-        cb.record_failure("peer-1", true).await;
+        // Current probe failure in half-open reopens circuit
+        cb.record_failure("peer-1", current_epoch(&cb, "peer-1"))
+            .await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::Open);
     }
 
@@ -781,8 +864,8 @@ mod tests {
         let cb = CircuitBreaker::new(config);
 
         // Open the circuit
-        cb.record_failure("peer-1", false).await;
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
+        cb.record_failure("peer-1", None).await;
         assert_eq!(cb.get_state("peer-1").await, CircuitState::Open);
 
         // Reset should clear state
@@ -801,7 +884,7 @@ mod tests {
 
         // Create circuits for multiple peers
         cb.should_allow("peer-1").await; // Creates closed circuit
-        cb.record_failure("peer-2", false).await; // Opens circuit
+        cb.record_failure("peer-2", None).await; // Opens circuit
 
         let states = cb.get_all_states().await;
         assert_eq!(states.get("peer-1"), Some(&CircuitState::Closed));
@@ -822,8 +905,8 @@ mod tests {
         };
         let cb = CircuitBreaker::new(config);
 
-        cb.record_failure("p", false).await;
-        cb.record_failure("p", false).await;
+        cb.record_failure("p", None).await;
+        cb.record_failure("p", None).await;
         assert_eq!(cb.get_state("p").await, CircuitState::Open);
         assert!(!cb.should_allow_sync("p"));
 
@@ -831,16 +914,20 @@ mod tests {
         assert!(cb.should_allow_sync("p")); // eligible after backoff
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit { probe_ticket: true }
+            DispatchDecision::Admit {
+                probe_epoch: Some(_)
+            }
         )); // probe claimed at dispatch
 
-        assert!(cb.record_success("p", true).await); // successful probe → half-open
+        assert!(cb.record_success("p", current_epoch(&cb, "p")).await); // successful probe → half-open
         assert_eq!(cb.get_state("p").await, CircuitState::HalfOpen);
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit { probe_ticket: true }
+            DispatchDecision::Admit {
+                probe_epoch: Some(_)
+            }
         )); // next probe claimed
-        assert!(cb.record_success("p", true).await); // second success → closed
+        assert!(cb.record_success("p", current_epoch(&cb, "p")).await); // second success → closed
         assert_eq!(cb.get_state("p").await, CircuitState::Closed);
     }
 
@@ -855,7 +942,7 @@ mod tests {
         };
         let cb = CircuitBreaker::new(config);
 
-        cb.record_failure("p", false).await; // open; backoff 40ms
+        cb.record_failure("p", None).await; // open; backoff 40ms
         assert!(!cb.should_allow_sync("p"));
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
@@ -865,12 +952,14 @@ mod tests {
         assert!(cb.should_allow_sync("p")); // eligible
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit { probe_ticket: true }
+            DispatchDecision::Admit {
+                probe_epoch: Some(_)
+            }
         )); // probe claimed
 
         // Failed probe must restart the block window with doubled backoff;
         // without it, the first expiry permanently un-gates the peer.
-        cb.record_failure("p", true).await;
+        cb.record_failure("p", current_epoch(&cb, "p")).await;
         assert_eq!(cb.get_state("p").await, CircuitState::Open);
         assert!(!cb.should_allow_sync("p"));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -887,14 +976,14 @@ mod tests {
             ..Default::default()
         };
         let cb = CircuitBreaker::new(config);
-        cb.record_failure("p", false).await;
+        cb.record_failure("p", None).await;
         assert_eq!(cb.get_state("p").await, CircuitState::Open);
 
         // Late results from requests sent before the circuit opened must
         // neither recover nor escalate the circuit.
-        cb.record_success("p", false).await;
+        cb.record_success("p", None).await;
         assert_eq!(cb.get_state("p").await, CircuitState::Open);
-        cb.record_failure("p", false).await;
+        cb.record_failure("p", None).await;
         assert_eq!(cb.get_state("p").await, CircuitState::Open);
         assert!(!cb.should_allow_sync("p"));
     }
@@ -909,7 +998,7 @@ mod tests {
             ..Default::default()
         };
         let cb = CircuitBreaker::new(config);
-        cb.record_failure("p", false).await;
+        cb.record_failure("p", None).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
 
         // Eligibility checks (candidate filtering) are read-only and never
@@ -919,7 +1008,9 @@ mod tests {
 
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit { probe_ticket: true }
+            DispatchDecision::Admit {
+                probe_epoch: Some(_)
+            }
         )); // first dispatch claims the probe
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
@@ -931,20 +1022,16 @@ mod tests {
         ));
 
         // The probe's success closes the circuit and reopens unrestricted
-        // traffic (closed-circuit admissions carry no probe ticket).
-        assert!(cb.record_success("p", true).await);
+        // traffic (closed-circuit admissions carry no probe epoch).
+        assert!(cb.record_success("p", current_epoch(&cb, "p")).await);
         assert_eq!(cb.get_state("p").await, CircuitState::Closed);
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit {
-                probe_ticket: false
-            }
+            DispatchDecision::Admit { probe_epoch: None }
         ));
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit {
-                probe_ticket: false
-            }
+            DispatchDecision::Admit { probe_epoch: None }
         ));
     }
 
@@ -958,14 +1045,16 @@ mod tests {
             ..Default::default()
         };
         let cb = CircuitBreaker::new(config);
-        cb.record_failure("p", false).await;
+        cb.record_failure("p", None).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
 
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit { probe_ticket: true }
+            DispatchDecision::Admit {
+                probe_epoch: Some(_)
+            }
         ));
-        assert!(cb.record_success("p", true).await); // probe success → half-open
+        assert!(cb.record_success("p", current_epoch(&cb, "p")).await); // probe success → half-open
         assert_eq!(cb.get_state("p").await, CircuitState::HalfOpen);
 
         // The interval still paces half-open probes after the transition: a
@@ -977,9 +1066,9 @@ mod tests {
 
         // And stale results without a claimed probe neither advance recovery
         // nor re-block the recovering peer in half-open.
-        assert!(!cb.record_success("p", false).await);
+        assert!(!cb.record_success("p", None).await);
         assert_eq!(cb.get_state("p").await, CircuitState::HalfOpen);
-        cb.record_failure("p", false).await;
+        cb.record_failure("p", None).await;
         assert_eq!(cb.get_state("p").await, CircuitState::HalfOpen);
     }
 
@@ -995,23 +1084,25 @@ mod tests {
             ..Default::default()
         };
         let cb = CircuitBreaker::new(config);
-        cb.record_failure("p", false).await;
+        cb.record_failure("p", None).await;
         tokio::time::sleep(Duration::from_millis(5)).await;
 
-        assert!(!cb.record_success("p", false).await); // stale success: no recovery
+        assert!(!cb.record_success("p", None).await); // stale success: no recovery
         assert_eq!(cb.get_state("p").await, CircuitState::Open);
 
-        cb.record_failure("p", false).await; // stale failure: no escalation
+        cb.record_failure("p", None).await; // stale failure: no escalation
         assert_eq!(cb.get_state("p").await, CircuitState::Open);
         // Backoff window unchanged (1ms, long elapsed): peer still eligible.
         assert!(cb.should_allow_sync("p"));
 
-        // A ticketed probe's success, by contrast, recovers the circuit.
+        // A current probe's success, by contrast, recovers the circuit.
         assert!(matches!(
             cb.try_claim_dispatch_sync("p"),
-            DispatchDecision::Admit { probe_ticket: true }
+            DispatchDecision::Admit {
+                probe_epoch: Some(_)
+            }
         ));
-        assert!(cb.record_success("p", true).await);
+        assert!(cb.record_success("p", current_epoch(&cb, "p")).await);
         assert_eq!(cb.get_state("p").await, CircuitState::HalfOpen);
     }
 
@@ -1031,7 +1122,7 @@ mod tests {
         };
         let cb = CircuitBreaker::new(config);
 
-        cb.record_failure("peer-1", false).await;
+        cb.record_failure("peer-1", None).await;
         assert!(!cb.should_allow_sync("peer-1")); // Blocked
     }
 
@@ -1075,11 +1166,11 @@ mod tests {
         });
 
         // First open: consecutive_opens = 1 -> backoff 5000 * 2^0 = 5000ms.
-        cb.record_failure("p", false).await;
-        // A ticketed probe failure while open escalates the block: this is the
+        cb.record_failure("p", None).await;
+        // A current probe failure while open escalates the block: this is the
         // same reopen path a real failed recovery probe drives.
         // consecutive_opens = 2 -> backoff 5000 * 2^1 = 10000ms.
-        cb.record_failure("p", true).await;
+        cb.record_failure("p", current_epoch(&cb, "p")).await;
 
         let logged = capture.contents();
         assert!(
@@ -1120,9 +1211,9 @@ mod tests {
             ..Default::default()
         });
 
-        cb.record_failure("p", false).await; // opens: consecutive_opens = 1
+        cb.record_failure("p", None).await; // opens: consecutive_opens = 1
         for _ in 2..=64 {
-            cb.record_failure("p", true).await; // failed recovery probe
+            cb.record_failure("p", current_epoch(&cb, "p")).await; // failed recovery probe
         }
 
         let reopens = logged_events(
@@ -1151,10 +1242,10 @@ mod tests {
             ..Default::default()
         });
 
-        cb.record_failure("p", false).await; // opens: consecutive_opens = 1
+        cb.record_failure("p", None).await; // opens: consecutive_opens = 1
         for _ in 2..=9 {
-            assert!(cb.record_success("p", true).await); // probe succeeds: half-open
-            cb.record_failure("p", true).await; // next probe fails: reopens
+            assert!(cb.record_success("p", current_epoch(&cb, "p")).await); // probe succeeds: half-open
+            cb.record_failure("p", current_epoch(&cb, "p")).await; // next probe fails: reopens
         }
 
         let reopens = logged_events(
@@ -1181,10 +1272,10 @@ mod tests {
                 circuits.get("p").unwrap().opened_at
             };
 
-            cb.record_failure("p", false).await; // opens
+            cb.record_failure("p", None).await; // opens
             let first_opened = opened_at(&cb);
-            cb.record_failure("p", true).await; // reopens
-            cb.record_failure("p", true).await; // reopens
+            cb.record_failure("p", current_epoch(&cb, "p")).await; // reopens
+            cb.record_failure("p", current_epoch(&cb, "p")).await; // reopens
             assert_eq!(
                 opened_at(&cb),
                 first_opened,
@@ -1192,7 +1283,7 @@ mod tests {
             );
 
             for _ in 0..success_threshold {
-                assert!(cb.record_success("p", true).await);
+                assert!(cb.record_success("p", current_epoch(&cb, "p")).await);
             }
             assert_eq!(cb.get_state("p").await, CircuitState::Closed);
 
@@ -1205,7 +1296,7 @@ mod tests {
             assert!(closed[0]["fields"]["open_for_secs"].is_u64());
 
             // The next outage starts its own clock.
-            cb.record_failure("p", false).await;
+            cb.record_failure("p", None).await;
             assert!(opened_at(&cb) > first_opened);
         }
     }

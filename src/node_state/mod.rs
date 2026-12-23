@@ -4887,7 +4887,7 @@ mod tests {
         let open = fresh_selection_peer("open-circuit");
         state
             .circuit_breaker
-            .record_failure("open-circuit", false)
+            .record_failure("open-circuit", None)
             .await;
         assert!(!state.circuit_breaker.should_allow_sync("open-circuit"));
         {

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.6] - 2026-12-22
+
+### Fixed
+
+- Bound each peer-forwarding retry round to try every candidate at most once before waiting, subscribe to capacity notifications before each round's attempts so wakeups are not missed, and clear per-round peer exclusions (including previously draining peers) after waiting. Previously, multiple recovering peers with busy probe slots could alternate without waiting, and failed or saturated peers were retried before trying other candidates.
+- Treat an interrupted non-5xx peer response body as terminal (`502 upstream_error`) rather than retrying a potentially completed generation, and continue spawn-failure peer fallback to the next candidate when a peer is unreachable or its probe slot is taken.
+- Inject the resolved `default_model` into forwarded requests that omitted `model` so peers do not substitute their own default, and drop the parsed JSON body before waiting or forwarding.
+- Track circuit-breaker half-open recovery probes by opening epoch instead of a plain boolean so a slow result from an earlier probe cannot close a freshly reopened circuit or escalate backoff twice, and stop clearing a closed circuit's failure count on streaming response headers alone.
+
 ## [1.24.5] - 2026-12-22
 
 ### Fixed

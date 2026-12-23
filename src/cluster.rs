@@ -388,12 +388,12 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
             // open is attributed as a recovery probe result; without traffic,
             // this is what closes the circuit after a peer comes back. When
             // the claim is denied (a routed request's probe is in flight),
-            // this round's result carries no ticket and cannot drive
+            // this round's result carries no epoch and cannot drive
             // recovery, but closed-circuit failure counting still works.
-            let gossip_probe_ticket = matches!(
-                circuit_breaker.try_claim_dispatch_sync(&cb_key),
-                crate::circuit_breaker::DispatchDecision::Admit { probe_ticket: true }
-            );
+            let gossip_probe_epoch = match circuit_breaker.try_claim_dispatch_sync(&cb_key) {
+                crate::circuit_breaker::DispatchDecision::Admit { probe_epoch } => probe_epoch,
+                crate::circuit_breaker::DispatchDecision::Deny => None,
+            };
 
             // Spawn each gossip request to avoid head-of-line blocking in the loop
             let send = tokio::spawn(async move {
@@ -442,14 +442,14 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
                                     // not a healthy one — record it as such instead of success.
                                     if (200..300).contains(&status) && drained {
                                         if circuit_breaker
-                                            .record_success(&cb_key, gossip_probe_ticket)
+                                            .record_success(&cb_key, gossip_probe_epoch)
                                             .await
                                         {
                                             capacity_notify.notify_waiters();
                                         }
                                     } else {
                                         circuit_breaker
-                                            .record_failure(&cb_key, gossip_probe_ticket)
+                                            .record_failure(&cb_key, gossip_probe_epoch)
                                             .await;
                                         debug!(
                                             "Failed to gossip to {} over Noise: HTTP {} (body drained: {})",
@@ -459,7 +459,7 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
                                 }
                                 Err(e) => {
                                     circuit_breaker
-                                        .record_failure(&cb_key, gossip_probe_ticket)
+                                        .record_failure(&cb_key, gossip_probe_epoch)
                                         .await;
                                     debug!(
                                         "Failed to gossip to {} over Noise: {}",
@@ -471,7 +471,7 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
                         }
                         Err(e) => {
                             circuit_breaker
-                                .record_failure(&cb_key, gossip_probe_ticket)
+                                .record_failure(&cb_key, gossip_probe_epoch)
                                 .await;
                             debug!("Failed to serialize gossip for {}: {}", peer_url, e);
                         }
@@ -488,7 +488,7 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
                             // Record success - resets failure count, and on a
                             // recovery transition wakes parked routing waiters.
                             if circuit_breaker
-                                .record_success(&cb_key, gossip_probe_ticket)
+                                .record_success(&cb_key, gossip_probe_epoch)
                                 .await
                             {
                                 capacity_notify.notify_waiters();
@@ -496,14 +496,14 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
                         }
                         Ok(resp) => {
                             circuit_breaker
-                                .record_failure(&cb_key, gossip_probe_ticket)
+                                .record_failure(&cb_key, gossip_probe_epoch)
                                 .await;
                             debug!("Failed to gossip to {}: HTTP {}", url, resp.status());
                         }
                         Err(e) => {
                             // Record failure - circuit breaker handles escalation and logging
                             circuit_breaker
-                                .record_failure(&cb_key, gossip_probe_ticket)
+                                .record_failure(&cb_key, gossip_probe_epoch)
                                 .await;
                             debug!(
                                 "Failed to gossip to {}: {}",
@@ -1067,8 +1067,8 @@ mod tests {
         let mut tracked = HashSet::new();
         let mut mapping = HashMap::new();
         let node_ids = HashSet::from([node_id.to_string()]);
-        cb.record_failure(peer_url, false).await;
-        cb.record_failure(node_id, false).await;
+        cb.record_failure(peer_url, None).await;
+        cb.record_failure(node_id, None).await;
         let node_state = cb.get_state(node_id).await;
         assert_eq!(node_state, CircuitState::Open);
 
@@ -1098,7 +1098,7 @@ mod tests {
         assert_eq!(cb.get_all_states().await, expected);
         assert!(tracked.contains(peer_url));
 
-        cb.record_failure(peer_url, false).await;
+        cb.record_failure(peer_url, None).await;
         assert_eq!(cb.get_state(peer_url).await, CircuitState::Open);
         reconcile_gossip_url_circuits(
             &cb,
@@ -2164,7 +2164,7 @@ mod tests {
         // once mapped to node-b's node_id.
         state
             .circuit_breaker
-            .record_failure("http://192.0.2.1:8080", false)
+            .record_failure("http://192.0.2.1:8080", None)
             .await;
         let mut tracked = HashSet::from(["http://192.0.2.1:8080".to_string()]);
 
@@ -2306,11 +2306,11 @@ mod tests {
             .insert("peer-dead".into(), "0.0.1".into());
         state
             .circuit_breaker
-            .record_failure("peer-dead", false)
+            .record_failure("peer-dead", None)
             .await;
         state
             .circuit_breaker
-            .record_failure("peer-stale", false)
+            .record_failure("peer-stale", None)
             .await;
         // Drop guard immediately so pending count is 0 (idle).
         let _ = state.track_peer_forward("peer-dead").await;
