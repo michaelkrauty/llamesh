@@ -16,7 +16,12 @@ use tokio::process::{Child, Command};
 use tokio::sync::Notify;
 use tracing::{info, warn, Instrument};
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+/// Cap on a single captured output line from `llama-server`. Bytes past this
+/// limit on the same line are drained until the next newline so the reader
+/// never grows its buffer unboundedly and never closes the pipe.
+const MAX_OUTPUT_LINE_BYTES: usize = 64 * 1024;
 
 /// Counter for local `llama-server` instances that exited abnormally, observed
 /// by the liveness check (`Instance::is_alive`). This is the sole runtime crash
@@ -934,10 +939,47 @@ impl Instance {
         let readers = self.output_readers.clone();
         readers.opened();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stream).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                info!(instance_id = %id, "{}: {}", name, line);
-                output_log.lock().push(line);
+            let mut reader = BufReader::new(stream);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match (&mut reader)
+                    .take(MAX_OUTPUT_LINE_BYTES as u64)
+                    .read_until(b'\n', &mut buf)
+                    .await
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let mut hit_eof = false;
+                        if buf.len() == MAX_OUTPUT_LINE_BYTES && buf.last() != Some(&b'\n') {
+                            loop {
+                                match reader.fill_buf().await {
+                                    Ok([]) | Err(_) => {
+                                        hit_eof = true;
+                                        break;
+                                    }
+                                    Ok(chunk) => {
+                                        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                                            reader.consume(pos + 1);
+                                            break;
+                                        }
+                                        let len = chunk.len();
+                                        reader.consume(len);
+                                    }
+                                }
+                            }
+                        }
+                        while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                            buf.pop();
+                        }
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        info!(instance_id = %id, "{}: {}", name, line);
+                        output_log.lock().push(line);
+                        if hit_eof {
+                            break;
+                        }
+                    }
+                }
             }
             readers.closed();
         });
@@ -1071,7 +1113,7 @@ impl Instance {
             )
             .await
             {
-                instance.read().await.mark_ready();
+                instance.write().await.mark_ready();
                 return Ok(());
             }
 
@@ -1082,13 +1124,27 @@ impl Instance {
         Err(anyhow!("Instance failed to become ready within timeout"))
     }
 
-    fn mark_ready(&self) {
+    fn mark_ready(&mut self) {
+        self.last_activity = Instant::now();
         if let Some(reservation) = &self.memory_reservation {
             reservation.mark_ready();
         }
         let mut status = self.status.lock();
         *status = InstanceStatus::Ready;
         self.ready_signal.notify_waiters();
+    }
+
+    /// Decrement `in_flight_requests` when a request finishes or is cancelled,
+    /// returning whether the instance became idle. Stamps `last_activity` only
+    /// on transition to idle so the idle timeout starts at completion without
+    /// disturbing `last_activity` while other requests remain in flight.
+    pub fn release_request_slot(&mut self) -> bool {
+        self.in_flight_requests = self.in_flight_requests.saturating_sub(1);
+        let became_idle = self.in_flight_requests == 0;
+        if became_idle {
+            self.last_activity = Instant::now();
+        }
+        became_idle
     }
 
     fn mark_failed(&self) {
@@ -2496,5 +2552,172 @@ mod tests {
             before_clean,
             "a clean exit (status 0) must not count as a crash"
         );
+    }
+
+    #[tokio::test]
+    async fn read_output_survives_non_utf8_and_continues_reading() {
+        use tokio::io::AsyncWriteExt;
+
+        let instance = Instance::new(
+            "utf8-test".to_string(),
+            "test-model".to_string(),
+            "default".to_string(),
+            "127.0.0.1".to_string(),
+            8080,
+            "hash123".to_string(),
+            false,
+        );
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        instance.read_output(reader, "stderr");
+
+        writer
+            .write_all(b"prefix \xff\xfe suffix\r\n")
+            .await
+            .expect("write non-utf8 line");
+        writer.flush().await.expect("flush non-utf8 line");
+        // Yield so the reader processes the invalid line before the next write;
+        // if the reader died, the next write would fail with BrokenPipe.
+        tokio::task::yield_now().await;
+        writer
+            .write_all(b"0.00.448.659 E srv load_model: failed to load model\n")
+            .await
+            .expect("reader must keep pipe open after invalid utf-8");
+        writer
+            .write_all(b"tail without newline")
+            .await
+            .expect("write final line without newline");
+        drop(writer);
+
+        assert!(
+            instance
+                .output_readers
+                .drained(Duration::from_secs(2))
+                .await,
+            "output reader should finish cleanly after EOF"
+        );
+        let startup = instance.output_log.lock().startup.clone();
+        assert_eq!(
+            startup,
+            vec![
+                "prefix \u{FFFD}\u{FFFD} suffix".to_string(),
+                "0.00.448.659 E srv load_model: failed to load model".to_string(),
+                "tail without newline".to_string(),
+            ]
+        );
+        assert_eq!(
+            instance.startup_failure_reason().as_deref(),
+            Some("srv load_model: failed to load model")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_output_bounds_oversized_line_and_keeps_reading() {
+        use tokio::io::AsyncWriteExt;
+
+        let instance = Instance::new(
+            "oversized-line-test".to_string(),
+            "test-model".to_string(),
+            "default".to_string(),
+            "127.0.0.1".to_string(),
+            8080,
+            "hash123".to_string(),
+            false,
+        );
+        let (mut writer, reader) = tokio::io::duplex(128 * 1024);
+        instance.read_output(reader, "stdout");
+
+        let mut payload = vec![b'a'; MAX_OUTPUT_LINE_BYTES + 1024];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"after huge line\n");
+        writer.write_all(&payload).await.expect("write payload");
+        drop(writer);
+
+        assert!(
+            instance
+                .output_readers
+                .drained(Duration::from_secs(2))
+                .await
+        );
+        let startup = instance.output_log.lock().startup.clone();
+        assert_eq!(startup.len(), 2);
+        assert_eq!(startup[0].len(), MAX_OUTPUT_LINE_BYTES);
+        assert_eq!(startup[1], "after huge line");
+    }
+
+    #[test]
+    fn release_request_slot_refreshes_last_activity_only_when_idle() {
+        let mut instance = Instance::new(
+            "slot-activity-test".to_string(),
+            "test-model".to_string(),
+            "default".to_string(),
+            "127.0.0.1".to_string(),
+            8080,
+            "hash123".to_string(),
+            false,
+        );
+        let stale = Instant::now() - Duration::from_secs(120);
+        instance.last_activity = stale;
+        instance.in_flight_requests = 2;
+
+        // Dropping from 2 to 1 leaves work in flight, so last_activity stays
+        // unchanged (preserving the wedge detector's activity check).
+        assert!(!instance.release_request_slot());
+        assert_eq!(instance.in_flight_requests, 1);
+        assert_eq!(instance.last_activity, stale);
+
+        // Dropping from 1 to 0 transitions to idle and refreshes last_activity.
+        assert!(instance.release_request_slot());
+        assert_eq!(instance.in_flight_requests, 0);
+        assert!(instance.last_activity > stale);
+        assert!(instance.last_activity.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_refreshes_last_activity_on_ready() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut inst = Instance::new(
+            "ready-activity-test".to_string(),
+            "test-model".to_string(),
+            "default".to_string(),
+            "127.0.0.1".to_string(),
+            port,
+            "hash123".to_string(),
+            false,
+        );
+        let stale = Instant::now() - Duration::from_secs(120);
+        inst.last_activity = stale;
+        *inst.child.lock() = Some(
+            Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sleeper"),
+        );
+        let inst_lock = tokio::sync::RwLock::new(inst);
+        let client = reqwest::Client::new();
+
+        Instance::wait_for_ready(&inst_lock, 5, None, &client)
+            .await
+            .expect("instance should become ready");
+
+        let inst = inst_lock.read().await;
+        assert!(inst.is_ready());
+        assert!(inst.last_activity > stale);
+        assert!(inst.last_activity.elapsed() < Duration::from_secs(5));
+        inst.stop().await.unwrap();
+        let _ = server.await;
     }
 }

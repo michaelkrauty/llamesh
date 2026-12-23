@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.4] - 2026-12-22
+
+### Fixed
+
+- Track instance idle time from readiness and request completion instead of only creation and dispatch, and skip non-ready (`Loading`) instances during idle eviction. Previously, slow prewarm loads exceeding `idle_timeout_seconds` could be evicted mid-load, and instances could be evicted immediately after finishing a long request.
+- Read `llama-server` stdout and stderr with bounded `read_until` and lossy UTF-8 decoding instead of `BufReader::lines()`. Previously, a single non-UTF-8 byte terminated the reader task, dropping subsequent logs and risking `SIGPIPE` on the child process.
+- Return HTTP `503` (`no_capacity`) instead of `500` on `NoAvailablePorts` and `PortInUse`, and release allocated ports only after the retiring child process has stopped rather than before.
+
 ## [1.24.3] - 2026-12-22
 
 ### Fixed

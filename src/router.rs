@@ -57,6 +57,10 @@ fn node_error_to_app_error(error: NodeError, node_id: &str) -> AppError {
             AppError::service_unavailable("Insufficient resources", "no_capacity")
                 .with_header(RETRY_AFTER, HeaderValue::from_static("30"))
         }
+        NodeError::NoAvailablePorts | NodeError::PortInUse(_) => {
+            AppError::service_unavailable(error.to_string(), "no_capacity")
+                .with_header(RETRY_AFTER, HeaderValue::from_static("5"))
+        }
         NodeError::ModelNotFound(model) => {
             AppError::model_not_found(format!("Model not found: {model}"))
         }
@@ -254,11 +258,11 @@ impl Drop for RequestGuard {
                 tokio::spawn(async move {
                     let (model, profile, became_idle) = {
                         let mut inst = lock.write().await;
-                        inst.in_flight_requests = inst.in_flight_requests.saturating_sub(1);
+                        let became_idle = inst.release_request_slot();
                         (
                             inst.model_name.clone(),
                             inst.profile_id.clone(),
-                            inst.in_flight_requests == 0,
+                            became_idle,
                         )
                     };
                     if became_idle {
@@ -1886,9 +1890,7 @@ pub async fn route_request(
                                         tenure_expired,
                                     ) = {
                                         let mut inst = instance_lock.write().await;
-                                        inst.in_flight_requests =
-                                            inst.in_flight_requests.saturating_sub(1);
-                                        let idle = inst.in_flight_requests == 0;
+                                        let idle = inst.release_request_slot();
                                         let was_draining = inst.draining.load(Ordering::Relaxed);
                                         let tenure_expired = inst
                                             .evictable_after
@@ -3136,6 +3138,91 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["type"], "model_not_found");
+    }
+
+    #[tokio::test]
+    async fn port_capacity_errors_return_retryable_503() {
+        for (error, expected_fragment) in [
+            (NodeError::NoAvailablePorts, "No available ports"),
+            (NodeError::PortInUse(8081), "8081"),
+        ] {
+            let response = node_error_to_app_error(error, "local-node").into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "5");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["type"], "no_capacity");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected_fragment),
+                "unexpected error body: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn request_guard_drop_refreshes_last_activity_when_idle() {
+        let config: crate::config::NodeConfig = serde_json::from_value(json!({
+            "node_id": "test-node",
+            "listen_addr": "127.0.0.1:0",
+            "max_vram_mb": 4096,
+            "max_sysmem_mb": 4096,
+            "default_model": "model",
+            "metrics_path": "/dev/null",
+            "model_defaults": {
+                "max_instances_per_model": 1,
+                "max_concurrent_requests_per_instance": 1,
+                "max_queue_size_per_model": 1
+            },
+            "llama_cpp": {
+                "enabled": false,
+                "repo_url": "",
+                "branch": "master",
+                "auto_update_interval_seconds": 0
+            },
+            "cluster": {"enabled": false, "gossip_interval_seconds": 5},
+            "http": {"request_body_limit_bytes": 1024, "idle_timeout_seconds": 60}
+        }))
+        .unwrap();
+        let cookbook = crate::config::Cookbook { models: vec![] };
+        let manager = crate::build_manager::BuildManager::new(config.llama_cpp.clone());
+        let state = Arc::new(NodeState::new(config, cookbook, manager).await.unwrap());
+
+        let stale = std::time::Instant::now() - Duration::from_secs(120);
+        let mut inst = Instance::new(
+            "guard-activity-test".into(),
+            "model".into(),
+            "default".into(),
+            "127.0.0.1".into(),
+            8080,
+            "hash".into(),
+            false,
+        );
+        inst.in_flight_requests = 1;
+        inst.last_activity = stale;
+        let inst_lock = Arc::new(RwLock::new(inst));
+
+        {
+            let mut guard = RequestGuard::new(state.clone());
+            guard.set_instance(inst_lock.clone());
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while inst_lock.read().await.in_flight_requests != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("RequestGuard drop should release in-flight slot");
+
+        let inst = inst_lock.read().await;
+        assert_eq!(inst.in_flight_requests, 0);
+        assert!(inst.last_activity > stale);
+        assert!(inst.last_activity.elapsed() < Duration::from_secs(5));
     }
 
     // A live, connected server-side socket whose peer is still attached.
