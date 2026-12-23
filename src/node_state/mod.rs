@@ -22,7 +22,7 @@ pub use spawn_reservations::{MemoryReservation, SpawnReservations};
 use crate::build_manager::BuildManager;
 use crate::config::{Cookbook, ModelDefaults, NodeConfig, Profile};
 use crate::discovery::Discovery;
-use crate::instance::{compute_args_hash, Instance, InstanceStatus, EXITED_OUTPUT_WAIT};
+use crate::instance::{compute_args_hash, Instance, InstanceStatus};
 use crate::memory_sampler::{GpuMemorySnapshot, MemorySampler};
 use crate::metrics::{Metrics, NodeResourceMetricsSnapshot};
 use crate::noise::NoiseContext;
@@ -55,6 +55,8 @@ pub enum NodeError {
     ModelNotFound(String),
     #[error("Insufficient resources even after eviction")]
     InsufficientResources,
+    #[error("Another instance with unknown memory requirements is loading")]
+    UnestimatedLoadInProgress,
     #[error("Yield to pending waiters")]
     YieldToWaiters,
     #[error("Local spawn failures exhausted, try peer")]
@@ -211,6 +213,8 @@ pub struct NodeState {
     /// Pending spawn counts and process-lifetime memory commitments. Additions
     /// require `instances.write()`; the synchronous registry lock is a leaf.
     pub spawn_reservations: Arc<SpawnReservations>,
+    /// Active cold-start eviction sequence and cooldown per launch configuration.
+    cold_oom_recoveries: Arc<parking_lot::Mutex<HashMap<String, (Instant, ColdOomRecoveryStage)>>>,
     /// Model:profile keys that failed to spawn due to InsufficientResources
     /// and need eviction of existing instances to proceed. Used by the drain
     /// scheduler to decide when to drain an incumbent model.
@@ -245,6 +249,23 @@ pub struct NodeState {
     pub upstreams: Arc<crate::upstream::Upstreams>,
     #[cfg(test)]
     test_hooks: Arc<guardrail_tests::TestHooks>,
+}
+
+/// Recovery state for a cold-start OOM sequence on one launch configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdOomRecoveryStage {
+    /// Stage 1 evicted idle instances; the next OOM failure may escalate to stage 2.
+    Stage1Done,
+    /// Recovery is in progress or stage 2 already ran; suppress further evictions until cooldown expires.
+    Exhausted,
+}
+
+/// Next action returned by [`NodeState::claim_cold_oom_recovery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdOomAction {
+    RunStage1,
+    RunStage2,
+    Cooldown,
 }
 
 use crate::security;
@@ -715,6 +736,7 @@ impl NodeState {
             circuit_breaker,
             capacity_notify: Arc::new(Notify::new()),
             spawn_reservations: Arc::new(SpawnReservations::default()),
+            cold_oom_recoveries: Arc::default(),
             #[cfg(test)]
             test_hooks: Arc::new(guardrail_tests::TestHooks::default()),
             needs_eviction: Arc::new(RwLock::new(HashSet::new())),
@@ -1389,6 +1411,11 @@ impl NodeState {
         let victims = self
             .pick_victims_from_accounting(instances, &accounting, required, check)
             .await?;
+        // Evicting incumbents cannot resolve an unknown footprint. Queue
+        // without scheduling a drain until the first load is ready or reaped.
+        if required == (0, 0) && accounting.reservations.has_unestimated_load() {
+            return Err(NodeError::UnestimatedLoadInProgress);
+        }
         Ok(SpawnPlan {
             victims,
             revision: accounting.reservations.revision,
@@ -1516,6 +1543,47 @@ impl NodeState {
         Err(NodeError::InsufficientResources)
     }
 
+    /// Admit at most one eviction sequence per hash per minute, even when
+    /// separate requests handle different stages or instances of the same profile.
+    fn claim_cold_oom_recovery(&self, hash: &str) -> ColdOomAction {
+        let mut recent = self.cold_oom_recoveries.lock();
+        recent.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+        match recent.get_mut(hash) {
+            None => {
+                if recent.len() >= 128 {
+                    return ColdOomAction::Cooldown;
+                }
+                recent.insert(
+                    hash.to_owned(),
+                    (Instant::now(), ColdOomRecoveryStage::Exhausted),
+                );
+                ColdOomAction::RunStage1
+            }
+            Some((_, stage @ ColdOomRecoveryStage::Stage1Done)) => {
+                *stage = ColdOomRecoveryStage::Exhausted;
+                ColdOomAction::RunStage2
+            }
+            Some((_, ColdOomRecoveryStage::Exhausted)) => ColdOomAction::Cooldown,
+        }
+    }
+
+    /// Allow one subsequent cold-start OOM for this hash to escalate to stage 2.
+    fn mark_cold_oom_stage1_done(&self, hash: &str) {
+        let mut recent = self.cold_oom_recoveries.lock();
+        if let Some((_, stage)) = recent.get_mut(hash) {
+            *stage = ColdOomRecoveryStage::Stage1Done;
+        }
+    }
+
+    /// Close any pending stage-2 escalation once the profile becomes ready,
+    /// keeping the cooldown active for the remainder of the window.
+    fn finish_cold_oom_recovery(&self, hash: &str) {
+        let mut recent = self.cold_oom_recoveries.lock();
+        if let Some((_, stage @ ColdOomRecoveryStage::Stage1Done)) = recent.get_mut(hash) {
+            *stage = ColdOomRecoveryStage::Exhausted;
+        }
+    }
+
     /// Evict all idle instances (cold-start OOM stage 1).
     /// Returns the count of evicted instances.
     async fn evict_all_idle_instances(&self) -> usize {
@@ -1601,7 +1669,17 @@ impl NodeState {
         let drain_start = std::time::Instant::now();
         let mut last_log = drain_start;
         loop {
-            // Check timeout first
+            let mut total_in_flight: usize = 0;
+            {
+                let instances = self.instances.read().await;
+                for (id, _) in &instances_to_drain {
+                    if let Some(inst_lock) = instances.get(id) {
+                        let inst = inst_lock.read().await;
+                        total_in_flight += inst.in_flight_requests;
+                    }
+                }
+            }
+
             if drain_start.elapsed() >= drain_timeout {
                 warn!(
                     event = "cold_oom_evict_stage2_timeout",
@@ -1611,23 +1689,11 @@ impl NodeState {
                 );
                 break;
             }
-
-            let mut all_idle = true;
-            let mut total_in_flight: usize = 0;
-            {
-                let instances = self.instances.read().await;
-                for (id, _) in &instances_to_drain {
-                    if let Some(inst_lock) = instances.get(id) {
-                        let inst = inst_lock.read().await;
-                        if inst.in_flight_requests > 0 {
-                            all_idle = false;
-                            total_in_flight += inst.in_flight_requests;
-                        }
-                    }
-                }
-            }
-
-            if all_idle {
+            if total_in_flight == 0 {
+                info!(
+                    event = "cold_oom_evict_stage2_drain_complete",
+                    "All instances drained, proceeding with eviction"
+                );
                 break;
             }
 
@@ -1648,11 +1714,6 @@ impl NodeState {
             // Wait a bit before checking again
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-
-        info!(
-            event = "cold_oom_evict_stage2_drain_complete",
-            "All instances drained, proceeding with eviction"
-        );
 
         let mut instances = self.instances.clone().write_owned().await;
         let removed = instances_to_drain
@@ -1740,15 +1801,6 @@ impl NodeState {
                 .map(|timeout| tokio::time::Instant::now() + timeout)
         });
 
-        // Track cold-start OOM retry stage:
-        // 0 = no failure yet
-        // 1 = first failure, will evict idle instances
-        // 2 = second failure (after evicting idle), will evict all gracefully
-        let mut cold_retry_stage = 0u8;
-
-        // Track consecutive spawn failures for exponential backoff.
-        // Prevents tight crash loops when the binary is fundamentally broken
-        // (e.g., missing shared libraries, bad binary path).
         let mut consecutive_spawn_failures = 0u32;
 
         // Token for this request - None = fresh request, Some = notified waiter with priority.
@@ -2013,133 +2065,44 @@ impl NodeState {
                     // transition in between and wait forever.
                     let ready_signal = inst.read().await.ready_signal.clone();
                     let ready = ready_signal.notified();
-                    let is_cold_start = {
-                        let r = inst.read().await;
-                        let s = r.status.lock().clone();
-                        if s == InstanceStatus::Ready {
-                            return Ok(slot_guard.detach());
-                        }
-                        if s == InstanceStatus::Failed {
-                            // Another request waiting on this load already
-                            // handles its failure; retry as a new arrival.
-                            if !r.claim_startup_failure() {
-                                drop(r);
-                                drop(slot_guard);
-                                continue;
-                            }
-                            // Instance failed immediately - check for cold-start OOM recovery
-                            let is_cold = r.is_cold_start;
-                            drop(r);
-                            // SlotReleaseGuard's Drop will decrement and notify.
-                            drop(slot_guard);
-
-                            consecutive_spawn_failures += 1;
-
-                            if is_cold {
-                                cold_retry_stage += 1;
-                                if cold_retry_stage == 1 {
-                                    // Stage 1: evict all idle instances
-                                    let evicted = self.evict_all_idle_instances().await;
-                                    if evicted > 0 {
-                                        info!(
-                                            event = "cold_oom_retry",
-                                            stage = 1,
-                                            model = %model_name,
-                                            evicted = evicted,
-                                            "Retrying after evicting idle instances"
-                                        );
-                                        continue;
-                                    }
-                                    // No idle instances - escalate to stage 2
-                                    cold_retry_stage = 2;
-                                }
-
-                                if cold_retry_stage == 2 {
-                                    // Stage 2: gracefully evict all (wait for active)
-                                    info!(
-                                        event = "cold_oom_retry",
-                                        stage = 2,
-                                        model = %model_name,
-                                        "Escalating to graceful eviction of all instances"
-                                    );
-                                    self.evict_all_instances_gracefully().await;
-                                    continue;
-                                }
-                            }
-
-                            // Stage 3: wait for capacity, up to the queue deadline
-                            // This can happen if eviction freed resources but another request claimed them,
-                            // or if the model truly requires more resources than the node has (config error).
-                            warn!(
-                                event = "waiting_for_resources",
-                                model = %model_name,
-                                profile = %profile.id,
-                                "All retry stages exhausted, waiting for cluster capacity"
-                            );
-                            // Subscribe before checking `draining`: shutdown wakes
-                            // capacity waiters once, reaching only futures that
-                            // already exist. The loop top returns `Draining`.
-                            let capacity = self.capacity_notify.notified();
-                            if !self.draining.load(Ordering::Relaxed) {
-                                // Bounded by the request's queue deadline; the
-                                // loop top returns QueueTimeout once it passes.
-                                match queue_deadline {
-                                    Some(deadline) => {
-                                        let _ = tokio::time::timeout_at(deadline, capacity).await;
-                                    }
-                                    None => capacity.await,
-                                }
-                            }
-                            continue; // Retry the loop
-                        }
-                        r.is_cold_start
-                    };
-
-                    // Wait for ready signal
-                    ready.await;
-
-                    // Check status again
-                    let r = inst.read().await;
-                    let s = r.status.lock().clone();
-                    if s == InstanceStatus::Ready {
-                        return Ok(slot_guard.detach());
-                    } else {
-                        // Another request waiting on this load already
-                        // handles its failure; retry as a new arrival.
-                        if !r.claim_startup_failure() {
-                            drop(r);
-                            drop(slot_guard);
-                            continue;
-                        }
-                        // Instance failed after startup - check for cold-start OOM recovery
-                        let is_cold = is_cold_start;
+                    let mut r = inst.read().await;
+                    if r.is_loading() {
                         drop(r);
-                        // SlotReleaseGuard's Drop will decrement and notify.
-                        drop(slot_guard);
+                        ready.await;
+                        r = inst.read().await;
+                    }
+                    if r.is_ready() {
+                        self.finish_cold_oom_recovery(&r.args_hash);
+                        return Ok(slot_guard.detach());
+                    }
+                    // Only one waiter handles a failed load. The others retry
+                    // as new arrivals, without counting the shared failure.
+                    if !r.claim_startup_failure() {
+                        continue;
+                    }
+                    let cold_oom = r.is_cold_start_oom().then(|| r.args_hash.clone());
+                    drop(r);
+                    drop(slot_guard);
+                    consecutive_spawn_failures += 1;
+                    if consecutive_spawn_failures >= MAX_LOCAL_SPAWN_FAILURES {
+                        continue; // No more retries to free capacity for.
+                    }
 
-                        consecutive_spawn_failures += 1;
-
-                        if is_cold {
-                            cold_retry_stage += 1;
-                            if cold_retry_stage == 1 {
-                                // Stage 1: evict all idle instances
+                    if let Some(hash) = cold_oom {
+                        match self.claim_cold_oom_recovery(&hash) {
+                            ColdOomAction::RunStage1 => {
                                 let evicted = self.evict_all_idle_instances().await;
                                 if evicted > 0 {
                                     info!(
                                         event = "cold_oom_retry",
                                         stage = 1,
                                         model = %model_name,
-                                        evicted = evicted,
+                                        evicted,
                                         "Retrying after evicting idle instances"
                                     );
+                                    self.mark_cold_oom_stage1_done(&hash);
                                     continue;
                                 }
-                                // No idle instances - escalate to stage 2
-                                cold_retry_stage = 2;
-                            }
-
-                            if cold_retry_stage == 2 {
-                                // Stage 2: gracefully evict all (wait for active)
                                 info!(
                                     event = "cold_oom_retry",
                                     stage = 2,
@@ -2149,27 +2112,28 @@ impl NodeState {
                                 self.evict_all_instances_gracefully().await;
                                 continue;
                             }
-                        }
-
-                        // Stage 3: wait for capacity, up to the queue deadline
-                        warn!(
-                            event = "waiting_for_resources",
-                            model = %model_name,
-                            profile = %profile.id,
-                            "All retry stages exhausted after startup failure, waiting for cluster capacity"
-                        );
-                        // Subscribe before checking `draining`, as above.
-                        let capacity = self.capacity_notify.notified();
-                        if !self.draining.load(Ordering::Relaxed) {
-                            // Bounded by the queue deadline, as above.
-                            match queue_deadline {
-                                Some(deadline) => {
-                                    let _ = tokio::time::timeout_at(deadline, capacity).await;
-                                }
-                                None => capacity.await,
+                            ColdOomAction::RunStage2 => {
+                                info!(
+                                    event = "cold_oom_retry",
+                                    stage = 2,
+                                    model = %model_name,
+                                    "Escalating to graceful eviction of all instances"
+                                );
+                                self.evict_all_instances_gracefully().await;
+                                continue;
                             }
+                            ColdOomAction::Cooldown => {}
                         }
-                        continue; // Retry the loop
+                    }
+
+                    // A broken profile may never see another capacity change.
+                    // Back off between attempts without extending the deadline.
+                    let retry = tokio::time::Instant::now()
+                        + Duration::from_millis(250 * u64::from(consecutive_spawn_failures));
+                    let until = queue_deadline.map_or(retry, |d| d.min(retry));
+                    let shutdown = self.shutdown_notify.notified();
+                    if !self.draining.load(Ordering::Relaxed) {
+                        let _ = tokio::time::timeout_at(until, shutdown).await;
                     }
                 }
                 Err(e) => {
@@ -2179,6 +2143,7 @@ impl NodeState {
                         NodeError::MaxInstancesNode => "max_instances_node",
                         NodeError::QueueFull => "queue_full",
                         NodeError::InsufficientResources => "insufficient_resources",
+                        NodeError::UnestimatedLoadInProgress => "unestimated_load_in_progress",
                         NodeError::YieldToWaiters => "yield_to_waiters",
                         _ => "other",
                     };
@@ -2189,6 +2154,7 @@ impl NodeState {
                             | NodeError::MaxInstancesNode
                             | NodeError::QueueFull
                             | NodeError::InsufficientResources
+                            | NodeError::UnestimatedLoadInProgress
                             | NodeError::YieldToWaiters
                     ) {
                         info!(
@@ -2301,6 +2267,7 @@ impl NodeState {
                             NodeError::MaxInstancesProfile
                                 | NodeError::MaxInstancesNode
                                 | NodeError::InsufficientResources
+                                | NodeError::UnestimatedLoadInProgress
                         ) {
                             self.wake_queue_if_admissible(model_name, &profile).await;
                         }
@@ -3049,18 +3016,6 @@ impl NodeState {
                 let ready =
                     Instance::wait_for_ready(&inst_clone, startup_timeout, api_key, &http_client)
                         .await;
-                if ready.is_err() {
-                    // A process that exited can still have its last lines in
-                    // its pipes: let the readers collect them, so the failure
-                    // report below can name the server's reason.
-                    let (readers, exited) = {
-                        let inst = inst_clone.read().await;
-                        (inst.output_readers.clone(), inst.get_pid().is_none())
-                    };
-                    if exited {
-                        readers.drained(EXITED_OUTPUT_WAIT).await;
-                    }
-                }
                 let inst = inst_clone.read().await;
                 if let Err(e) = ready {
                     // Name the server's own reason, which otherwise appears

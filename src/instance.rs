@@ -150,7 +150,19 @@ const MAX_RECENT_ERRORS: usize = 5;
 
 /// How long to wait, once a process is seen to have exited, for its output
 /// readers to collect what is still in its pipes before reporting the exit.
-pub const EXITED_OUTPUT_WAIT: Duration = Duration::from_secs(1);
+const EXITED_OUTPUT_WAIT: Duration = Duration::from_secs(1);
+
+// Allocation failures can come directly from the backend, without a llama.cpp
+// error prefix, and be followed by a generic model-load error.
+static OOM_ERROR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)out of (?:device |host )?memory|insufficient memory|cannot allocate memory|",
+        r"cudaErrorMemoryAllocation|bad_alloc|VK_ERROR_OUT_OF_(?:DEVICE|HOST)_MEMORY|",
+        r"ggml_backend_alloc\w*.*fail|failed to allocate(?:$|:| \d| .*\b(?:memory|buffer|tensor))|",
+        r"(?:^|\s)oom(?:$|[ :!])"
+    ))
+    .unwrap()
+});
 
 /// An error-level line in `llama-server`'s log, which llama.cpp marks with an
 /// `E` after the timestamp: `0.00.448.659 E srv    load_model: failed to load
@@ -233,6 +245,8 @@ pub struct OutputLog {
     /// emptied and no longer collected once the startup has ended.
     startup: Vec<String>,
     startup_ended: bool,
+    // Retained after the startup log is freed, for the request handling failure.
+    startup_oom: bool,
     /// The error messages (see [`error_message`]) written since the last
     /// other log line, oldest first, for explaining an unexpected exit.
     recent_errors: VecDeque<String>,
@@ -249,8 +263,11 @@ impl OutputLog {
         } else if OTHER_LOG_LINE_REGEX.is_match(&clean) {
             self.recent_errors.clear();
         }
-        if !self.startup_ended && self.startup.len() < MAX_STARTUP_LOG_LINES {
-            self.startup.push(line);
+        if !self.startup_ended {
+            self.startup_oom |= OOM_ERROR_REGEX.is_match(&clean);
+            if self.startup.len() < MAX_STARTUP_LOG_LINES {
+                self.startup.push(line);
+            }
         }
     }
 
@@ -970,6 +987,10 @@ impl Instance {
         startup_error_lines(&self.output_log.lock().startup, exited)
     }
 
+    pub fn is_cold_start_oom(&self) -> bool {
+        self.is_cold_start && self.output_log.lock().startup_oom
+    }
+
     /// Free the startup log and stop collecting it, once the startup has
     /// ended and the log has been used.
     pub fn end_startup_log(&self) {
@@ -1024,7 +1045,12 @@ impl Instance {
             {
                 let inst = instance.read().await;
                 if !inst.is_alive() {
-                    inst.mark_failed();
+                    // Collect the last error from the pipes before waking the
+                    // request that will decide whether to evict other models.
+                    let readers = inst.output_readers.clone();
+                    drop(inst);
+                    readers.drained(EXITED_OUTPUT_WAIT).await;
+                    instance.read().await.mark_failed();
                     return Err(anyhow!(
                         "Instance process exited unexpectedly while waiting for readiness"
                     ));
@@ -1173,6 +1199,9 @@ impl Instance {
                     if !status.success() && status.signal() != Some(libc::SIGTERM) {
                         INSTANCES_CRASHED_TOTAL.fetch_add(1, Ordering::Relaxed);
                     }
+                    if status.signal() == Some(libc::SIGKILL) || status.code() == Some(137) {
+                        self.output_log.lock().startup_oom = true;
+                    }
                     self.report_exit(status);
                     *guard = None;
                     if let Some(reservation) = &self.memory_reservation {
@@ -1278,6 +1307,29 @@ mod tests {
         assert!(logs.contains("Spawning instance redact-id"), "{logs}");
         assert!(!logs.contains("backend-secret"), "{logs}");
         assert!(!logs.contains("hf_secret_token"), "{logs}");
+    }
+
+    #[test]
+    fn startup_oom_requires_memory_failure_evidence() {
+        for message in [
+            "CUDA error: out of memory",
+            "E ggml_backend_alloc_buffer: allocation failed",
+            "failed to allocate CUDA0 buffer",
+            "std::bad_alloc",
+            "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+            "OOM",
+        ] {
+            assert!(OOM_ERROR_REGEX.is_match(message), "{message}");
+        }
+        for message in [
+            "failed to load model",
+            "failed to allocate port",
+            "missing file: boom.gguf",
+            "HF download failed",
+            "invalid argument: --oom",
+        ] {
+            assert!(!OOM_ERROR_REGEX.is_match(message), "{message}");
+        }
     }
 
     #[test]
