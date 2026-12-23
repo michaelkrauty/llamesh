@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.1] - 2026-12-22
+
+### Fixed
+
+- Update `serde_json` to 1.0.157, past RUSTSEC-2026-0650. A crafted JSON request body of a few kilobytes could overflow the stack while it was parsed and crash the proxy. The body is parsed after the API key is checked, so with `auth` enabled only a client with a valid key could do this. Such a body now gets a `400`. The update also covers RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+- Update `h2` to 0.4.21, past RUSTSEC-2026-0258. The previous version queued empty HTTP/2 DATA frames without limit, so a peer could make memory use grow without bound, or cause a panic, on a stream that was not being read. The proxy accepts HTTP/2 on its listen port, so it used the affected code.
+- Update `snow`, which implements the Noise transport between nodes, to 0.9.7, past RUSTSEC-2026-0626. A tampered handshake message could leave a handshake unable to recover.
+- Update the TLS dependencies: `rustls` to 0.23.49 (RUSTSEC-2026-0285, RUSTSEC-2026-0346, RUSTSEC-2026-0348, RUSTSEC-2026-0349), and `rustls-webpki` to 0.103.17 and `webpki-roots` to 1.0.12, which no longer trust the emSign intermediate certificates whose private keys are publicly known (RUSTSEC-2026-0381, RUSTSEC-2026-0382).
+
+### Changed
+
+- Update other locked dependencies that have advisories: `anyhow` to 1.0.105 (RUSTSEC-2026-0190), `quinn-proto` to 0.11.19 (RUSTSEC-2026-0185), `quinn-udp` to 0.5.16 (RUSTSEC-2026-0538), `rustix` to 1.1.6 (RUSTSEC-2026-0486), `tokio` to 1.51.7 (RUSTSEC-2026-0386), and `url` to 2.5.9 (RUSTSEC-2026-0592).
+- Update `pin-project-lite` to 0.2.19 and `spin` to 0.9.9. The versions locked before had been yanked from crates.io.
+- Remove the dependencies `dashmap`, `hex`, `tower-http`, and `mockall`, which nothing used.
+
 ## [1.24.0] - 2026-11-29
 
 ### Added
