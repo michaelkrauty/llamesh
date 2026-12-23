@@ -1271,3 +1271,35 @@ async fn retire_instances_releases_port_only_after_process_stops() {
         .expect("released port must be re-reservable");
     lease.release().await;
 }
+
+#[tokio::test]
+async fn oom_drain_waits_for_a_victim_another_pass_is_stopping() {
+    use tokio::io::AsyncReadExt;
+    let state = retirement_state().await;
+    let (victim, mut stdout, pid) = mapped_victim(&state, "victim", 500, true).await;
+    victim.write().await.in_flight_requests = 1;
+    let recovery = state.evict_all_instances_gracefully();
+    tokio::pin!(recovery);
+    assert!(futures::poll!(&mut recovery).is_pending());
+
+    victim.write().await.in_flight_requests = 0;
+    state.notify_instance_idle(&victim).await;
+    let mut term = [0; 4];
+    timeout(Duration::from_secs(5), stdout.read_exact(&mut term))
+        .await
+        .expect("drained victim was not stopped")
+        .unwrap();
+    assert!(state.instances.read().await.is_empty());
+    let early = timeout(Duration::from_millis(300), &mut recovery).await;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    assert!(
+        early.is_err(),
+        "recovery resumed while the victim was alive"
+    );
+    timeout(Duration::from_secs(5), recovery).await.unwrap();
+    assert!(state.spawn_reservations.snapshot().entries.is_empty());
+}

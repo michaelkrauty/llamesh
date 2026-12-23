@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.7] - 2026-12-22
+
+### Fixed
+
+- Relay queue wakeups when a notified waiter exits without acquiring a slot (disconnect, deadline, spawn error, or full queue) or when a notifier is cancelled, recheck capacity after enqueueing on fairness/`YieldToWaiters` paths, and stop binary-swap-drained instances immediately once idle instead of waiting for the 10-second sweep. Previously, lost or dropped queue wakes could stall waiting requests for up to 10 seconds on an idle GPU.
+- Stop treating VRAM held by non-llamesh processes as evictable when scoring peer cold-start capacity, and omit draining instances from gossip `loaded_models`.
+- Fall back to an available peer when a local queue is full (`local_queue_full_peer_fallback`), unless the request was already forwarded to this node.
+
 ## [1.24.6] - 2026-12-22
 
 ### Fixed

@@ -142,8 +142,8 @@ struct WedgeDetectorState {
 ///
 /// ## Key Patterns
 ///
-/// - **notify_queue()**: Drops `queues` lock BEFORE acquiring `pending_tokens`.
-///   Token is generated atomically before unlock, ensuring consistency.
+/// - **notify_queue()**: Acquires `pending_tokens` while holding `queues`, so a
+///   notified waiter is always visible in one of the two.
 ///
 /// - **try_get_or_spawn()**: Acquires `instances` write lock, may call
 ///   `notify_queue()` which needs `queues` → must release `instances` first.
@@ -354,42 +354,28 @@ async fn remove_queue_entry_from(
 }
 
 /// Owns a promoted queue token until the request either acquires capacity,
-/// requeues, errors, or is cancelled.
+/// requeues, errors, or is cancelled. A request that leaves without using its
+/// wake passes it to the next one in the queue, on drop or by `hand_off`.
 pub struct PendingQueuePermit {
     key: String,
     token: u64,
-    pending_tokens: Arc<RwLock<HashMap<String, HashSet<u64>>>>,
-    metrics: Arc<Metrics>,
+    state: NodeState,
     released: bool,
 }
 
 impl PendingQueuePermit {
-    fn new(
-        key: String,
-        token: u64,
-        pending_tokens: Arc<RwLock<HashMap<String, HashSet<u64>>>>,
-        metrics: Arc<Metrics>,
-    ) -> Self {
-        Self {
-            key,
-            token,
-            pending_tokens,
-            metrics,
-            released: false,
-        }
-    }
-
+    /// Remove the token of a request that used its wake or queued again.
     async fn release(&mut self) {
         if self.released {
             return;
         }
-        remove_pending_token_from(
-            self.pending_tokens.clone(),
-            self.metrics.clone(),
-            self.key.clone(),
-            self.token,
-        )
-        .await;
+        self.state.remove_pending_token(&self.key, self.token).await;
+        self.released = true;
+    }
+
+    /// Remove the token of a request that is leaving, and wake the next one.
+    async fn hand_off(mut self) {
+        self.state.hand_off_wake(&self.key, self.token).await;
         self.released = true;
     }
 }
@@ -400,16 +386,13 @@ impl Drop for PendingQueuePermit {
             return;
         }
 
-        let pending_tokens = self.pending_tokens.clone();
-        let metrics = self.metrics.clone();
+        let state = self.state.clone();
         let key = self.key.clone();
         let token = self.token;
 
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
-                handle.spawn(async move {
-                    remove_pending_token_from(pending_tokens, metrics, key, token).await;
-                });
+                handle.spawn(async move { state.hand_off_wake(&key, token).await });
             }
             Err(_) => {
                 warn!(
@@ -419,25 +402,6 @@ impl Drop for PendingQueuePermit {
                 );
             }
         }
-    }
-}
-
-async fn remove_pending_token_from(
-    pending_tokens: Arc<RwLock<HashMap<String, HashSet<u64>>>>,
-    metrics: Arc<Metrics>,
-    key: String,
-    token: u64,
-) {
-    let mut pending = pending_tokens.write().await;
-    let mut remove_empty = false;
-    if let Some(set) = pending.get_mut(&key) {
-        if set.remove(&token) {
-            metrics.dec_pending_tokens();
-        }
-        remove_empty = set.is_empty();
-    }
-    if remove_empty {
-        pending.remove(&key);
     }
 }
 
@@ -595,8 +559,7 @@ impl Drop for SlotReleaseGuard {
                 (i.model_name.clone(), i.profile_id.clone(), became_idle)
             };
             if became_idle {
-                state.maybe_cancel_drains().await;
-                state.notify_all_queues().await;
+                state.notify_instance_idle(&inst).await;
             } else {
                 state.notify_queue(&model, &profile).await;
             }
@@ -1391,6 +1354,28 @@ impl NodeState {
         self.gossip_trigger.notify_one();
     }
 
+    /// Wake queued requests after `instance` finished its last request.
+    pub async fn notify_instance_idle(&self, instance: &RwLock<Instance>) {
+        self.maybe_cancel_drains().await;
+        let retire = {
+            let inst = instance.read().await;
+            inst.draining.load(Ordering::Relaxed)
+                && !inst.draining_for_competitor.load(Ordering::Relaxed)
+        };
+        if retire {
+            // It takes no more requests, yet holds its memory and its place in
+            // the instance limits until it is removed. Removal wakes the queues.
+            let state = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = state.check_idle_instances().await {
+                    error!("Eviction pass after drain failed: {}", e);
+                }
+            });
+        } else {
+            self.notify_all_queues().await;
+        }
+    }
+
     /// Side-effect-free admission plan shared by spawning and queue rechecks.
     async fn plan_spawn(
         &self,
@@ -1641,7 +1626,7 @@ impl NodeState {
     /// Marks all instances as draining and waits for active requests to complete.
     async fn evict_all_instances_gracefully(&self) {
         // First, mark all instances as draining to prevent new requests
-        let mut instances_to_drain: Vec<(String, u16)> = Vec::new();
+        let mut instances_to_drain = Vec::new();
         {
             let instances = self.instances.read().await;
             for (id, inst_lock) in instances.iter() {
@@ -1649,7 +1634,7 @@ impl NodeState {
                 inst.draining
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 inst.draining_for_competitor.store(false, Ordering::Relaxed);
-                instances_to_drain.push((id.clone(), inst.port));
+                instances_to_drain.push((id.clone(), inst.memory_reservation.clone()));
             }
         }
 
@@ -1723,13 +1708,19 @@ impl NodeState {
             .filter_map(|(id, _)| instances.remove(id).map(|inst| (inst, "cold_oom_stage2")))
             .collect();
         let _ = self.retire_instances(instances, removed, false).await;
+        // An instance that went idle may have been removed by another pass
+        // that is still stopping it.
+        for (_, memory) in instances_to_drain {
+            if let Some(memory) = memory {
+                memory.wait_released().await;
+            }
+        }
     }
 
     /// Mark all running instances as draining after a binary swap.
     ///
     /// Draining instances will not receive new requests (checked in instance selection).
-    /// The background eviction loop (`check_idle_instances`) will terminate them once their
-    /// in-flight request count drops to 0. New requests will spawn fresh instances using
+    /// Idle ones are stopped at once, the others when their in-flight request count drops to 0. New requests will spawn fresh instances using
     /// the new binary.
     pub async fn drain_instances_for_binary_update(&self) {
         let instances = self.instances.read().await;
@@ -1761,10 +1752,15 @@ impl NodeState {
                 count = drained_count,
                 "Marked all running instances as draining for binary update"
             );
+            // Stop the idle ones now, not on the next maintenance tick: until
+            // then they count against the limits that replacements need.
+            if let Err(e) = self.check_idle_instances().await {
+                error!("Eviction pass after binary update failed: {}", e);
+            }
             // Notify capacity change so waiting requests can spawn new instances
             // with the updated binary
-            self.capacity_notify.notify_waiters();
             self.notify_all_queues().await;
+            self.gossip_trigger.notify_one();
         }
     }
 
@@ -1834,8 +1830,8 @@ impl NodeState {
             // one more try — if it still fails, the binary is likely broken.
             const MAX_LOCAL_SPAWN_FAILURES: u32 = 3;
             if consecutive_spawn_failures >= MAX_LOCAL_SPAWN_FAILURES {
-                if let Some(mut token) = my_token.take() {
-                    token.release().await;
+                if let Some(token) = my_token.take() {
+                    token.hand_off().await;
                 }
                 warn!(
                     event = "spawn_failures_exhausted",
@@ -1848,8 +1844,8 @@ impl NodeState {
             }
             // If node is draining, stop waiting and let the request fail fast
             if self.draining.load(Ordering::Relaxed) {
-                if let Some(mut token) = my_token.take() {
-                    token.release().await;
+                if let Some(token) = my_token.take() {
+                    token.hand_off().await;
                 }
                 return Err(NodeError::Draining);
             }
@@ -1857,8 +1853,8 @@ impl NodeState {
             if let Some(deadline) = queue_deadline {
                 if tokio::time::Instant::now() >= deadline {
                     // Clean up pending token if we have one
-                    if let Some(mut token) = my_token.take() {
-                        token.release().await;
+                    if let Some(token) = my_token.take() {
+                        token.hand_off().await;
                     }
                     // A waiter can be woken just before its deadline and hit
                     // this check on the next iteration, before re-queueing.
@@ -1971,6 +1967,10 @@ impl NodeState {
                     info!(event = "queue_enqueue", model = %model_name, queue_length = queue_len, reason = "fairness");
                 }
 
+                // The waiters ahead may have left, or capacity opened, before
+                // this request became visible in the queue.
+                self.wake_queue_if_admissible(model_name, &profile).await;
+
                 // Wait for queue notification with optional timeout
                 let wait_result = match queue_deadline {
                     Some(deadline) => {
@@ -1980,8 +1980,7 @@ impl NodeState {
                             self.record_queue_timeout(model_name);
                             self.remove_queue_entry(&key, queue_token).await;
                             queue_guard.disarm();
-                            self.remove_pending_token(model_name, &profile.id, queue_token)
-                                .await;
+                            self.remove_pending_token(&key, queue_token).await;
                             return Err(NodeError::QueueTimeout);
                         }
                         match tokio::time::timeout(remaining, rx).await {
@@ -1990,8 +1989,7 @@ impl NodeState {
                                 self.record_queue_timeout(model_name);
                                 self.remove_queue_entry(&key, queue_token).await;
                                 queue_guard.disarm();
-                                self.remove_pending_token(model_name, &profile.id, queue_token)
-                                    .await;
+                                self.remove_pending_token(&key, queue_token).await;
                                 return Err(NodeError::QueueTimeout);
                             }
                         }
@@ -2008,8 +2006,7 @@ impl NodeState {
                     Err(_) => {
                         self.remove_queue_entry(&key, queue_token).await;
                         queue_guard.disarm();
-                        self.remove_pending_token(model_name, &profile.id, queue_token)
-                            .await;
+                        self.remove_pending_token(&key, queue_token).await;
                         return Err(NodeError::QueueError);
                     }
                 }
@@ -2053,6 +2050,10 @@ impl NodeState {
                     // Successfully acquired slot - clean up pending token and record metrics
                     if let Some(mut token) = my_token.take() {
                         token.release().await;
+                        // While pending, the token held back a wake for a
+                        // request that queued behind it.
+                        self.notify_waiters_for_available_slots(model_name, &profile.id)
+                            .await;
                     }
                     // Record queue wait time if we waited
                     if let Some(start) = queue_start {
@@ -2167,11 +2168,6 @@ impl NodeState {
                             "Instance spawn blocked, queueing request"
                         );
 
-                        // If we had a token but failed to acquire, clear it before re-queueing
-                        if let Some(mut token) = my_token.take() {
-                            token.release().await;
-                        }
-
                         let key = format!("{}:{}", model_name, profile.id);
                         #[cfg(test)]
                         guardrail_tests::pause_at(&self.test_hooks.before_enqueue).await;
@@ -2249,6 +2245,12 @@ impl NodeState {
                         #[cfg(test)]
                         guardrail_tests::pause_at(&self.test_hooks.after_enqueue).await;
 
+                        // Kept until queued again: leaving above instead passes
+                        // the wake on.
+                        if let Some(mut token) = my_token.take() {
+                            token.release().await;
+                        }
+
                         // Track that this model needs eviction to spawn (outside queues lock)
                         if matches!(
                             e,
@@ -2262,14 +2264,16 @@ impl NodeState {
                         // the capacity check above may have been abandoned
                         // before this request became visible in the queue, in
                         // which case its abandon notification found nobody to
-                        // wake. Now that we are enqueued, re-check the gate
-                        // and wake the queue's front waiter if it cleared.
+                        // wake. The waiters this request yielded to may have left
+                        // in the same window. Now that we are enqueued, re-check
+                        // the gate and wake the queue's front waiter if it cleared.
                         if matches!(
                             e,
                             NodeError::MaxInstancesProfile
                                 | NodeError::MaxInstancesNode
                                 | NodeError::InsufficientResources
                                 | NodeError::UnestimatedLoadInProgress
+                                | NodeError::YieldToWaiters
                         ) {
                             self.wake_queue_if_admissible(model_name, &profile).await;
                         }
@@ -2283,8 +2287,7 @@ impl NodeState {
                                     self.record_queue_timeout(model_name);
                                     self.remove_queue_entry(&key, queue_token).await;
                                     queue_guard.disarm();
-                                    self.remove_pending_token(model_name, &profile.id, queue_token)
-                                        .await;
+                                    self.remove_pending_token(&key, queue_token).await;
                                     return Err(NodeError::QueueTimeout);
                                 }
                                 match tokio::time::timeout(remaining, rx).await {
@@ -2293,12 +2296,7 @@ impl NodeState {
                                         self.record_queue_timeout(model_name);
                                         self.remove_queue_entry(&key, queue_token).await;
                                         queue_guard.disarm();
-                                        self.remove_pending_token(
-                                            model_name,
-                                            &profile.id,
-                                            queue_token,
-                                        )
-                                        .await;
+                                        self.remove_pending_token(&key, queue_token).await;
                                         return Err(NodeError::QueueTimeout);
                                     }
                                 }
@@ -2315,15 +2313,14 @@ impl NodeState {
                             Err(_) => {
                                 self.remove_queue_entry(&key, queue_token).await;
                                 queue_guard.disarm();
-                                self.remove_pending_token(model_name, &profile.id, queue_token)
-                                    .await;
+                                self.remove_pending_token(&key, queue_token).await;
                                 return Err(NodeError::QueueError);
                             }
                         }
                     } else {
                         // Clean up token for non-retriable errors
-                        if let Some(mut token) = my_token.take() {
-                            token.release().await;
+                        if let Some(token) = my_token.take() {
+                            token.hand_off().await;
                         }
                         return Err(e);
                     }
@@ -3217,7 +3214,10 @@ impl NodeState {
         let mut instance_counts: HashMap<String, usize> = HashMap::new();
         for inst_lock in instances.values() {
             let inst = inst_lock.read().await;
-            if *inst.status.lock() == InstanceStatus::Ready {
+            // A draining instance takes no new requests, so it is not warm.
+            if *inst.status.lock() == InstanceStatus::Ready
+                && !inst.draining.load(Ordering::Relaxed)
+            {
                 let key = format!("{}:{}", inst.model_name, inst.profile_id);
                 loaded_models.push(key.clone());
                 *instance_counts.entry(key).or_default() += 1;
@@ -3733,15 +3733,25 @@ impl NodeState {
     }
 
     /// Remove a pending token after waiter successfully acquires slot or times out.
-    async fn remove_pending_token(&self, model_name: &str, profile_id: &str, token: u64) {
-        let key = format!("{model_name}:{profile_id}");
-        remove_pending_token_from(
-            self.pending_tokens.clone(),
-            self.metrics.clone(),
-            key,
-            token,
-        )
-        .await;
+    async fn remove_pending_token(&self, key: &str, token: u64) {
+        let mut pending = self.pending_tokens.write().await;
+        let mut remove_empty = false;
+        if let Some(set) = pending.get_mut(key) {
+            if set.remove(&token) {
+                self.metrics.dec_pending_tokens();
+            }
+            remove_empty = set.is_empty();
+        }
+        if remove_empty {
+            pending.remove(key);
+        }
+    }
+
+    /// The token goes first: a request about to queue behind it either sees it
+    /// gone when it rechecks capacity, or is already queued and woken here.
+    async fn hand_off_wake(&self, key: &str, token: u64) {
+        self.remove_pending_token(key, token).await;
+        self.notify_queue_by_key(key).await;
     }
 
     /// Remove a queued waiter by its preassigned token. This is used on timeout
@@ -3788,26 +3798,23 @@ impl NodeState {
 
     async fn notify_queue_by_key(&self, key: &str) -> bool {
         loop {
-            let entry = {
-                // LOCK_ORDER: queues (2) - released before pending_tokens (3)
-                let mut queues = self.queues.write().await;
-                let Some(queue) = queues.get_mut(key) else {
-                    return false;
-                };
-                let entry = queue.pop_front();
-                if queue.is_empty() {
-                    queues.remove(key);
-                }
-                entry
-            };
-
-            let Some(entry) = entry else {
+            // LOCK_ORDER: queues (2), then pending_tokens (3) while promoting.
+            // The entry is popped only after the last await before the send,
+            // so a cancelled caller leaves the waiter in the queue.
+            let mut queues = self.queues.write().await;
+            let Some(queue) = queues.get_mut(key) else {
                 return false;
             };
+            let Some(token) = queue.front().map(|entry| entry.token) else {
+                return false;
+            };
+            let permit = self.promote_pending_token(key.to_string(), token).await;
+            let entry = queue.pop_front().expect("queues lock is held");
+            if queue.is_empty() {
+                queues.remove(key);
+            }
+            drop(queues);
 
-            let permit = self
-                .promote_pending_token(key.to_string(), entry.token)
-                .await;
             match entry.tx.send(permit) {
                 Ok(()) => {
                     info!(event = "queue_dequeue", model_key = %key, token = entry.token);
@@ -3823,7 +3830,7 @@ impl NodeState {
 
     async fn promote_pending_token(&self, key: String, token: u64) -> PendingQueuePermit {
         {
-            // LOCK_ORDER: pending_tokens (3) - queues already released
+            // LOCK_ORDER: pending_tokens (3) - the caller may hold queues (2)
             let mut pending = self.pending_tokens.write().await;
             let inserted = pending.entry(key.clone()).or_default().insert(token);
             if inserted {
@@ -3831,12 +3838,12 @@ impl NodeState {
             }
         }
 
-        PendingQueuePermit::new(
+        PendingQueuePermit {
             key,
             token,
-            self.pending_tokens.clone(),
-            self.metrics.clone(),
-        )
+            state: self.clone(),
+            released: false,
+        }
     }
 
     // ── Drain Scheduling ─────────────────────────────────────────────────
@@ -4483,8 +4490,10 @@ fn calculate_cold_start_cost(peer: &PeerState, vram_required: u64, sysmem_requir
     // Model doesn't fit - estimate eviction cost
     // We need to estimate how many instances would need to be evicted
 
-    // If max capacity isn't enough, model can't fit
-    let total_vram_ok = vram_required == 0 || peer.max_vram >= vram_required;
+    // If max capacity isn't enough, model can't fit. Eviction can't free VRAM
+    // held by other processes.
+    let evictable_max_vram = peer.max_vram.saturating_sub(peer.external_vram_mb);
+    let total_vram_ok = vram_required == 0 || evictable_max_vram >= vram_required;
     let total_sysmem_ok = sysmem_required == 0 || peer.max_sysmem >= sysmem_required;
 
     if !total_vram_ok || !total_sysmem_ok {
@@ -4497,13 +4506,13 @@ fn calculate_cold_start_cost(peer: &PeerState, vram_required: u64, sysmem_requir
     let sysmem_deficit = sysmem_required.saturating_sub(peer.available_sysmem);
 
     // Rough estimate: assume each instance uses avg memory
-    // avg_vram_per_instance = (max_vram - available_vram) / active_instances
+    // avg_vram_per_instance = (evictable_max_vram - available_vram) / active_instances
     let eviction_count = if peer.active_instances == 0 {
         // No instances to evict, but somehow memory is insufficient
         // This shouldn't happen, but handle it conservatively
         1
     } else {
-        let used_vram = peer.max_vram.saturating_sub(peer.available_vram);
+        let used_vram = evictable_max_vram.saturating_sub(peer.available_vram);
         let used_sysmem = peer.max_sysmem.saturating_sub(peer.available_sysmem);
 
         let avg_vram = if used_vram > 0 {
@@ -6531,6 +6540,24 @@ models:
             (cost - 10000.0).abs() < 0.1,
             "Expected 10000 for cannot-fit, got {cost}"
         );
+    }
+
+    #[test]
+    fn test_cold_start_cost_counts_external_vram_as_not_evictable() {
+        let mut peer = sample_peer(vec![]);
+        peer.max_vram = 24_000;
+        peer.external_vram_mb = 20_000;
+        peer.available_vram = 4_000;
+        for active_instances in [0, 1] {
+            peer.active_instances = active_instances;
+            assert_eq!(calculate_cold_start_cost(&peer, 16_000, 0), 10_000.0);
+        }
+
+        // Llamesh holds 16000 MB in two instances; both must go for 12000 MB.
+        peer.active_instances = 2;
+        peer.external_vram_mb = 8_000;
+        peer.available_vram = 0;
+        assert_eq!(calculate_cold_start_cost(&peer, 12_000, 0), 900.0);
     }
 
     #[test]
