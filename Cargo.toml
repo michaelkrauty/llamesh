@@ -1,6 +1,6 @@
 [package]
 name = "llamesh"
-version = "1.24.0"
+version = "1.24.1"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -26,10 +26,8 @@ clap = { version = "4", features = ["derive"] }
 ulid = "1"
 anyhow = "1"
 tower = "0.4"
-tower-http = { version = "0.5", features = ["trace", "cors"] }
 futures = "0.3"
 bytes = "1"
-dashmap = "5"
 chrono = "0.4"
 thiserror = "1"
 shlex = "1.3.0"
@@ -49,7 +47,6 @@ procfs = "0.17"
 snow = "0.9"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 base64 = "0.22"
-hex = "0.4"
 dirs = "5"
 hmac = "0.12"
 sha2 = "0.10"
@@ -67,6 +64,4 @@ regex = "1.12.2"
 tempfile = "3"
 # Keepalive getters, used to assert peer socket configuration.
 socket2 = { version = "0.6", features = ["all"] }
-mockall = "0.13"
-futures = "0.3"
 tokio = { version = "1", features = ["full", "test-util"] }
