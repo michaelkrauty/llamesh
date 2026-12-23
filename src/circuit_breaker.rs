@@ -110,6 +110,7 @@ impl PeerCircuit {
 
 /// Configuration for circuit breaker behavior
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     /// Failures before opening circuit (default: 5)
     #[serde(default = "default_failure_threshold")]
