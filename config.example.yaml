@@ -12,8 +12,11 @@
 node_id: "node-a"
 
 # Address and port to listen on (required)
-# Use "0.0.0.0:8080" to listen on all interfaces
-listen_addr: "0.0.0.0:8080"
+# The loopback address accepts connections from this machine only. Clustering and
+# remote clients need a reachable address, such as "0.0.0.0:8080" for all IPv4
+# interfaces; set up API authentication (below) before using one, because without
+# it anyone who can reach the listener can use the API and the admin endpoints.
+listen_addr: "127.0.0.1:8080"
 
 # Public URL other nodes/clients use to reach this node (optional)
 # If not set, peers will use the address they connected from
@@ -199,7 +202,7 @@ cluster:
 
   # Peer discovery configuration
   discovery:
-    # Enable mDNS for zero-config LAN discovery (default: true)
+    # Enable mDNS for automatic LAN discovery (default: true)
     # Note: mDNS uses UDP multicast on port 5353. If firewalled, use explicit peers below.
     mdns: true
     # mDNS service name (default: "_llama-mesh._tcp.local")
@@ -215,6 +218,9 @@ cluster:
   # Noise Protocol encryption for inter-node traffic
   noise:
     # Enable Noise Protocol (default: true)
+    # WARNING: with this off and cluster_tls not enabled, anyone who can reach the
+    # listener can post to /cluster/gossip unauthenticated, even when API
+    # authentication is on. Keep Noise enabled, or configure cluster_tls.
     enabled: true
 
     # Trust-On-First-Use: auto-accept new peer keys (default: true)
@@ -313,27 +319,31 @@ metrics_path: "./node-metrics.json"
 # API Authentication (optional)
 # -----------------------------------------------------------------------------
 
-auth:
-  enabled: true
-  # Header name for API key (case-insensitive matching)
-  required_header: "x-api-key"
-  # List of valid API keys
-  allowed_keys:
-    - "my-secret-key-1"
-    - "my-secret-key-2"
+# Set this up before listening on anything but loopback. Generate a random key
+# for each client, for example with `openssl rand -hex 32`, and put this section in
+# a secrets.yaml that only the llamesh user can read. A section in secrets.yaml
+# replaces the same section in this file.
+# auth:
+#   enabled: true
+#   # Header name for API key (case-insensitive matching)
+#   required_header: "x-api-key"
+#   # List of valid API keys; startup fails if it is empty while auth is enabled
+#   allowed_keys: []
 
 # -----------------------------------------------------------------------------
 # TLS Configuration (optional)
 # -----------------------------------------------------------------------------
 
 # TLS for public API (client → proxy)
+# Plain HTTP is still accepted on the same port when this is enabled.
 server_tls:
   enabled: false
   cert_path: "./tls/server.crt"
   key_path: "./tls/server.key"
 
 # DEPRECATED: mTLS for inter-node traffic
-# Use cluster.noise instead (Noise Protocol)
+# Use cluster.noise instead (Noise Protocol). If you turn Noise off, enable this:
+# without either, /cluster/gossip is unauthenticated.
 # cluster_tls:
 #   enabled: false
 #   ca_cert_path: "./tls/ca.crt"

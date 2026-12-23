@@ -92,7 +92,7 @@ src/
 │  └─ permissions.rs  — File permission enforcement for secrets
 ├─ discovery/
 │  ├─ mod.rs          — Peer discovery abstraction
-│  └─ mdns.rs         — mDNS zero-config LAN peer discovery
+│  └─ mdns.rs         — mDNS automatic LAN peer discovery
 ├─ errors.rs          — AppError/ApiError types for structured HTTP error responses
 ├─ logging.rs         — Structured JSON logging with daily rotation
 ├─ health.rs          — /healthz, /readyz probes
@@ -123,7 +123,7 @@ Example `config.yaml`:
 
 ```yaml
 node_id: "node-a"
-listen_addr: "0.0.0.0:8080"
+listen_addr: "127.0.0.1:8080"             # this machine only; clustering and remote clients need a reachable address
 public_url: "https://node-a.example.com"  # optional, used in cluster metadata
 
 # Resource guardrails (memory in MiB)
@@ -189,7 +189,7 @@ cluster:
 
   # Peer discovery
   discovery:
-    mdns: true                           # Zero-config LAN discovery (default: true)
+    mdns: true                           # Automatic LAN discovery (default: true)
     service_name: "_llama-mesh._tcp.local"
 
   # Explicit peers for WAN/cross-subnet (additive with mDNS)
@@ -200,7 +200,7 @@ cluster:
 
   # Noise Protocol encryption (default: enabled)
   noise:
-    enabled: true
+    enabled: true                        # Without this or cluster_tls, HTTP gossip is unauthenticated
     tofu: true                           # Trust-On-First-Use (default: true)
     config_dir: ~/.llama-mesh/           # Secrets directory (default)
     # private_key_path: null             # Override: config_dir/node.key
@@ -249,13 +249,12 @@ wedge_detector:
 #   max_keep_files: 7       # daily files kept, including the current day's (>= 1)
 #   compression: true       # gzip compress rotated files
 
-# API auth (optional)
-auth:
-  enabled: true
-  required_header: "x-api-key"
-  allowed_keys:
-    - "my-secret-key-1"
-    - "my-secret-key-2"
+# API auth (optional, but set it up before listening on a reachable address).
+# Keep this section in secrets.yaml, with random keys you generate.
+# auth:
+#   enabled: true
+#   required_header: "x-api-key"
+#   allowed_keys: []        # startup fails if empty while auth is enabled
 
 # TLS for client -> node (public API)
 server_tls:
@@ -283,11 +282,13 @@ Scalar config fields can be overridden via environment variables using the `LLAM
 * Top-level fields use `_` as separator: `LLAMESH_NODE_ID`, `LLAMESH_MAX_VRAM_MB`, `LLAMESH_LISTEN_ADDR`
 * Nested fields use `__` (double underscore): `LLAMESH_CLUSTER__ENABLED`, `LLAMESH_HTTP__IDLE_TIMEOUT_SECONDS`
 
-Environment variables take precedence over file-based configuration. This is for config overrides, not for secrets (secrets use `secrets.yaml` or Noise token files).
+Settings are applied in this order, later ones winning: `config.yaml`, then the scalar `LLAMESH_` overrides, then the `auth`, `server_tls`, and `cluster_tls` sections of `secrets.yaml`. A section supplied there replaces the earlier one entirely, not key by key, so an override such as `LLAMESH_AUTH__ENABLED` has no effect when `secrets.yaml` has an `auth` section. Use the environment variables for config overrides, not for secrets (secrets use `secrets.yaml` or Noise token files).
 
 #### Cluster Security Examples
 
-**Hobbyist (zero-config):** Just enable cluster - mDNS discovers LAN peers, keys auto-generated:
+All nodes in a cluster must share the same cluster token, and each must listen on an address the others can reach. A node without a token generates its own on first start, so copy one node's `cluster_token` file to the others, or set the same `CLUSTER_TOKEN` environment variable on each. Do not copy `node.key`, which is unique to its node.
+
+**Hobbyist (automatic LAN discovery):** Enable cluster - mDNS discovers LAN peers, node keys auto-generated:
 
 ```yaml
 cluster:
@@ -708,7 +709,7 @@ Request (example):
 
 ```json
 {
-  "model": "gpt-oss-20b:fast",
+  "model": "nomic-embed:default",
   "input": [
     "Llama.cpp is a lightweight C/C++ inference engine.",
     "Mesh proxy nodes can route requests across a cluster."
@@ -718,7 +719,7 @@ Request (example):
 
 Behavior:
 
-* Resolves `model` to a cookbook profile whose `llama_server_args` include `--embedding`.
+* Resolves `model` to a cookbook profile whose `llama_server_args` include `--embedding`. The example uses the `nomic-embed` model from `cookbook.example.yaml`.
 * Forwards the request to a matching `llama-server` instance (or starts one) and returns an OpenAI-compatible embeddings response.
 * If no embedding-capable profile exists for the requested model, returns a 404 `model_not_found` error (the endpoint itself is always present; capability is per-profile / per-instance).
 
@@ -734,7 +735,7 @@ Request (example):
 
 ```json
 {
-  "model": "qwen3-vl-8b:default",
+  "model": "bge-reranker:default",
   "query": "what does speculative decoding do?",
   "documents": [
     "Speculative decoding speeds up sampling by using a smaller draft model.",
@@ -745,7 +746,7 @@ Request (example):
 
 Behavior:
 
-* Resolves `model` to a reranking-capable profile in the cookbook.
+* Resolves `model` to a reranking-capable profile in the cookbook. The example uses the `bge-reranker` model from `cookbook.example.yaml`.
 * Forwards the request to a reranking-capable `llama-server` instance using whatever reranking HTTP endpoint and JSON schema are defined by the deployed `llama-server` version (see `tools/server` docs), and returns its response unchanged.
 * If the requested model resolves to a profile whose `llama_server_args` include neither `--rerank` nor `--reranking`, returns a 404 `model_not_found` error with `param: "model"`.
 * If the profile is configured for reranking but the `llama-server` instance rejects the request, the instance's error status and body are relayed to the client unchanged.
@@ -842,11 +843,13 @@ The proxy uses standard HTTP status codes with the following canonical mappings:
   * Conditions:
     * Unexpected, non-recoverable internal failures not covered by other codes.
 * `502 Bad Gateway`:
-  * `type`: `"peer_forward_failed"` or `"upstream_error"`.
+  * `type`: `"upstream_error"`.
   * Conditions:
-    * `peer_forward_failed`: A request to a cluster peer failed before the peer responded (connection, handshake, or transport error).
-    * `upstream_error`: A request to a local `llama-server` instance failed before its response was complete (for example, the connection was refused or reset, or `upstream_read_timeout_ms` elapsed), or a peer's response body could not be read. Error responses from an instance are relayed with their own status. A request to an external upstream gets this error only when it runs for `max_request_duration_ms`; any other failure there is served without the upstream.
+    * A request to a local `llama-server` instance failed before its response was complete (for example, the connection was refused or reset, or `upstream_read_timeout_ms` elapsed). Error responses from an instance are relayed with their own status.
+    * A request that fell back to a peer after local spawning failed repeatedly got a non-streaming response whose body could not be read.
+    * A request to an external upstream ran for `max_request_duration_ms`; any other failure there is served without the upstream.
   * The `message` names the step that failed followed by its underlying causes, for example `Upstream error: error sending request for url (...): operation timed out`.
+  * Other failures to get a response from a cluster peer (a connection, handshake, or transport error, or a non-streaming body that breaks off) do not end the request. The node waits for cluster capacity to change and routes the request again, to a peer or a local instance. While it waits, the request can still fail with `queue_timeout` or `draining`. If the peer was the fallback after repeated local spawn failures and never responded, the client gets the original local error instead.
 * `503 Service Unavailable`:
   * `type`: `"no_capacity"`, `"queue_full"`, `"queue_timeout"`, `"spawn_failures_exhausted"`, `"upstream_unavailable"`, or `"draining"`.
   * Conditions:
@@ -905,7 +908,7 @@ Key `proxy_*` series exposed. Gauges reflect the current moment; most counters a
 ### Cluster / Admin
 
 * `GET /cluster/nodes` -> current view of nodes and their capacities.
-* `POST /cluster/gossip` -> internal peer gossip endpoint (used by nodes to exchange state). When Noise is enabled without cluster mTLS, plain HTTP gossip is rejected.
+* `POST /cluster/gossip` -> internal peer gossip endpoint (used by nodes to exchange state). When Noise is enabled without cluster mTLS, plain HTTP gossip is rejected. With both disabled it is accepted without authentication, even when API auth is enabled (see **Cluster / Mesh Design > Security**).
 * `POST /admin/prewarm` -> request pre-warming with JSON `{"model":"name:profile"}`, resolved only against the local cookbook. Success returns 200 `{"status":"ok","message":"Model prewarmed"}`; a missing or non-string `model` returns 400 `{"status":"error","message":"Missing model field"}`, an unresolved model returns 404 `{"status":"error","message":"Model not found"}`, a profile with only an external upstream returns 400 `{"status":"error","message":"..."}` because it has no instance to start, and a spawn/admission failure returns 503 `{"status":"error","message":"..."}`. A cold prewarm starts loading without waiting for readiness.
 * `POST /admin/rebuild-llama` -> trigger on-demand `llama.cpp` rebuild.
 
@@ -1091,7 +1094,7 @@ Each instance is a `llama-server` process spawned by the proxy:
 
 * Wedged-instance watchdog (`wedge_detector`, opt-in, disabled by default):
 
-  * A request whose `llama-server` accepts it then goes silent (the connection stays open but no response bytes arrive) keeps `in_flight_requests > 0` forever. That instance is never idle-eligible (idle eviction requires `in_flight_requests == 0`) and the held slot keeps `current_requests > 0`, so a graceful drain (`wait_for_drain`) cannot complete until the process is killed by hand. `upstream_read_timeout_ms` bounds this per request — for every request to a local `llama-server`, and, on the same setting, for the response body of a *streaming* request forwarded to a cluster peer over the Noise transport (each body chunk is read under a per-chunk inactivity timeout), so a peer that goes silent mid-stream cannot pin the forwarding node's slot either. A *non-streaming* peer forward buffers the peer body and retries when an error response cannot be read completely (re-forwarding), so it is intentionally not bounded by this timeout: the serving node's own timeout and watchdog bound a stalled instance there, and TCP keepalive detects a peer that has disappeared (see [Timeouts](#timeouts)). The watchdog is the instance-level complement (local instances only).
+  * A request whose `llama-server` accepts it then goes silent (the connection stays open but no response bytes arrive) keeps `in_flight_requests > 0` forever. That instance is never idle-eligible (idle eviction requires `in_flight_requests == 0`) and the held slot keeps `current_requests > 0`, so a graceful drain (`wait_for_drain`) cannot complete until the process is killed by hand. `upstream_read_timeout_ms`, when set (it is 0, disabled, by default), bounds this per request — for every request to a local `llama-server`, and, on the same setting, for the response body of a *streaming* request forwarded to a cluster peer over the Noise transport (each body chunk is read under a per-chunk inactivity timeout), so a peer that goes silent mid-stream cannot pin the forwarding node's slot either. A *non-streaming* peer forward buffers the peer body and retries when an error response cannot be read completely (re-forwarding), so it is intentionally not bounded by this timeout: the serving node's own timeout and watchdog, if enabled there, bound a stalled instance, and TCP keepalive detects a peer that has disappeared (see [Timeouts](#timeouts)). The watchdog is the instance-level complement (local instances only).
   * When enabled, a background task samples each Ready, slot-holding instance's per-process CPU (procfs `utime + stime` delta) and GPU (NVML per-process `sm_util`) every `sample_interval_ms`. An instance that is flat at ~0% CPU **and** ~0% GPU while holding a slot for a request that is waiting on it (see streaming backpressure below) continuously for `window_ms` is judged wedged and stopped — making the stuck upstream call error out so the slot releases through the normal request-cleanup path (the same effect as an operator killing the PID).
   * Unlike a wall-clock timeout, the activity signal distinguishes a slow-but-active generation (CPU or GPU busy) from a true hang (both flat), so it does not abort legitimately long or non-streaming requests. A real GPU-bound decode reports `sm_util > 0` even when CPU is idle and is never flagged. On a GPU node the watchdog only trusts an *absent* per-process GPU reading as "idle" after it has seen per-process utilization report a busy process at least once on that node *and* the current NVML sweep returned a complete picture (no device errored); until then it does not act on idle CPU alone. A node with no NVML GPU is treated as "GPU activity unknown" — so a non-NVIDIA GPU (Metal/ROCm/Vulkan) is never wrongly flagged — unless the operator sets `cpu_only: true` to assert the node has no GPU of any vendor, in which case idle CPU while holding a slot is itself the signal.
   * Kills increment `proxy_wedged_instances_killed_total` and log an `instance_wedged` warning. Killing a wedged process releases *all* its slots, which is correct because a process flat on both CPU and GPU while a request waits on it is not making progress on that request.
@@ -1221,7 +1224,7 @@ Each node is responsible for its local `llama.cpp`.
   * `keep_builds` controls how many previous (non-active) builds are retained for rollback (default 3); the build the live binary currently resolves to is always kept in addition, regardless of this count or age. Only builds that contain `bin/llama-server` count; an inputs stamp alone does not make a build complete. Cleanup, which runs after a new build is activated, removes build directories without a binary, which a build that failed or was interrupted leaves behind, and considers both legacy `<build_path>-<commit>` and current `<build_path>-<commit>_<inputs-id>` directories. Both forms count toward retention; other directories next to them, and any directory that resolving the configured `binary_path` passes through (including one that only holds a symlink along the way), are left alone.
   * Run smoke test:
 
-    * `llama-server --help` or simple trivial prompt.
+    * `llama-server --help` must exit successfully. No model is loaded and no prompt is run.
   * If smoke test passes:
 
     * Atomically swap symlink at `binary_path` to the new binary.
@@ -1266,7 +1269,7 @@ Manual control:
 
 Peer discovery uses two complementary methods, both additive:
 
-* **mDNS (primary, zero-config)**: Enabled by default. Nodes advertise and discover peers on the LAN using the `_llama-mesh._tcp.local` service name. No configuration required for single-subnet deployments.
+* **mDNS (primary, automatic LAN discovery)**: Enabled by default. Nodes advertise and discover peers on the LAN using the `_llama-mesh._tcp.local` service name. No peer list is required for single-subnet deployments, but discovery does not grant membership: the nodes must still share a cluster token.
 * **Explicit peer URLs (secondary)**: For WAN or cross-subnet connections, peers can be listed explicitly in `cluster.peers`. These are merged with mDNS-discovered peers.
 
 Advertisements automatically track interface addresses compatible with the configured listener: IPv4 for `0.0.0.0`, IPv6 for `[::]`, or the specific bound address. Each service uses a distinct SRV hostname so other services on the same host cannot contribute incompatible cached addresses. Self-advertisements are ignored, endpoint updates replace the previous discovered address, and orderly shutdown withdraws the service.
@@ -1302,7 +1305,7 @@ The proxy attaches a `X-Llama-Mesh-Hops` header to forwarded requests. This is i
 
 The proxy uses the Noise Protocol Framework (`Noise_XX_25519_ChaChaPoly_SHA256`) for encrypted inter-node communication:
 
-* **Zero-config encryption**: Noise static X25519 keys are auto-generated on first run.
+* **Automatic node keys**: Noise static X25519 keys are auto-generated on first run.
 * **Perfect forward secrecy**: Each session uses ephemeral keys.
 * **HMAC-SHA256 cluster token**: Shared secret proves cluster membership during handshake.
 * **TOFU (Trust-On-First-Use)**: SSH-style peer trust model. New peer keys are automatically accepted on first connection.
@@ -1316,6 +1319,8 @@ Secrets are stored in `~/.llama-mesh/` with strict permissions (mode 600 for fil
 
 When enabled, Noise is used for cluster gossip and peer request forwarding. mTLS remains available as the legacy fallback when Noise is disabled.
 
+**Warning:** disabling Noise without enabling cluster mTLS leaves HTTP `/cluster/gossip` unauthenticated, even when API auth is enabled, so anyone who can reach the listener can inject cluster state. Keep Noise enabled or configure cluster mTLS.
+
 **mTLS (Legacy, Deprecated)**
 
 mTLS is still supported but deprecated in favor of Noise Protocol:
@@ -1323,7 +1328,7 @@ mTLS is still supported but deprecated in favor of Noise Protocol:
 * Mutual TLS, over TLS 1.2 or 1.3.
 * All inbound TLS handshakes, including public HTTPS, have a fixed 30-second deadline after protocol detection, matching Noise negotiation. Expiry closes the connection; this deadline does not limit established HTTP requests.
 * Nodes trust a common CA.
-* Node identity is derived from certificate subject (e.g. `CN=node-a`) and strictly enforced against the sender's claimed node ID.
+* Node identity is derived from certificate subject (e.g. `CN=node-a`). For inbound HTTP gossip with cluster mTLS enabled, it is strictly enforced against the sender's claimed node ID. Other requests on the shared listener, inference included, do not require a client certificate.
 * Accepted TLS gossip carries both the certificate identity and the connection's remote socket address. Peers advertising loopback placeholders can infer and refresh routing endpoints using that source IP and the advertised listener port, subject to the address precedence rules above. Source metadata does not bypass certificate or node ID checks.
 * When both `noise` and `cluster_tls` are enabled, Noise is preferred for cluster gossip and peer request forwarding.
 
@@ -1353,15 +1358,22 @@ mTLS is still supported but deprecated in favor of Noise Protocol:
 * `max_wait_in_queue_ms` per request (global default + per model override). 0 means infinite wait.
 * `max_request_duration_ms` per request (default 0, unlimited). 0 means no timeout.
 
-If either timeout is exceeded, proxy returns error and cancels the request.
+If either timeout is exceeded, proxy returns error and cancels the request; a streamed response that has already started ends early instead. For a request forwarded to a peer, `max_request_duration_ms` bounds each attempt, and an attempt that exceeds it before the response starts is retried like any other transport failure.
 
-Outbound peer connections, on both the Noise and the HTTP cluster transports, also have fixed liveness bounds that apply regardless of these settings:
+By default nothing limits how long a request may wait on a live but silent instance, peer, or upstream: `max_request_duration_ms` and `upstream_read_timeout_ms` are 0 and the wedged-instance watchdog is disabled. The fixed limits below cover only connecting and hosts that disappear. When requests must be bounded, set `max_request_duration_ms` on every node that serves or forwards them.
+
+Outbound peer connections, on both the Noise and the HTTP cluster transports, have these fixed limits regardless of the settings above:
 
 * Establishment (TCP connect plus the Noise handshake and peer verification, or plus TLS) must complete within 30 seconds, matching the inbound handshake deadline. The request has not been sent when this expires, so it is a transport failure that the forwarder retries elsewhere, like a refused connection.
 * TCP keepalive probes a connection after 15 seconds of silence, every 15 seconds, and fails it after 3 unanswered probes. On Linux the HTTP transport also sets `TCP_USER_TIMEOUT` to the minute those probes take, which bounds unacknowledged data the same way. A peer host that disappears without closing its connections (power loss, network partition) therefore fails an in-flight forward within about a minute instead of holding the forwarding node's slot indefinitely. A live peer's kernel answers the probes while a long generation sends no response bytes, so slow requests are unaffected.
-* Silence from a live peer, such as one whose own `llama-server` instance has stalled, is bounded on the node that runs the instance, by its `upstream_read_timeout_ms` and wedged-instance watchdog; the resulting error is returned to the forwarding node. `max_request_duration_ms` remains the end-to-end bound.
 
-Connections to external upstreams have fixed bounds of the same kind. Connecting, TLS handshake included, must complete within 10 seconds, and TCP keepalive probes a connection as it does a peer's, so an upstream host that disappears while a request waits for its response fails that request within about a minute. Either failure leaves the request to be served without the upstream. Silence from a live upstream is bounded by its health checks and by `max_request_duration_ms`; `upstream_read_timeout_ms` does not apply.
+These do not detect a live peer that has gone silent, such as one whose own `llama-server` instance has stalled. The opt-in safeguards for that are:
+
+* On the node that runs the instance, `upstream_read_timeout_ms` and the wedged-instance watchdog end the stalled request, and the resulting error is returned to the forwarding node.
+* On the forwarding node, `upstream_read_timeout_ms` bounds silence within the body of a streaming response, over the Noise transport only.
+* `max_request_duration_ms` bounds the attempt as a whole.
+
+Connections to external upstreams have fixed limits of the same kind. Connecting, TLS handshake included, must complete within 10 seconds, and TCP keepalive probes a connection as it does a peer's, so an upstream host that disappears while a request waits for its response fails that request within about a minute. Either failure leaves the request to be served without the upstream. A live upstream can pass its health checks while a request to it hangs. Failing health checks release only a request the upstream has not yet answered, not a streamed response that has started, so `max_request_duration_ms` is the only limit on a silent upstream that stays healthy; `upstream_read_timeout_ms` and the watchdog do not apply.
 
 Configuration tips:
 
@@ -1591,6 +1603,8 @@ See **Cluster / Mesh Design > Security** above for Noise Protocol and mTLS detai
 Python (OpenAI client pointed to proxy):
 
 ```python
+import os
+
 from openai import OpenAI
 
 client = OpenAI(
@@ -1599,7 +1613,7 @@ client = OpenAI(
     # (`x-api-key` in the example config), not from `Authorization: Bearer`.
     # The client still requires an `api_key` value, so pass a placeholder.
     api_key="unused",
-    default_headers={"x-api-key": "my-secret-key-1"},
+    default_headers={"x-api-key": os.environ["PROXY_API_KEY"]},
 )
 
 resp = client.chat.completions.create(
