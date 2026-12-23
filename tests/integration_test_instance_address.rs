@@ -93,6 +93,7 @@ async fn instances_listening_on_ipv6_addresses_serve_requests() {
         .unwrap();
     tokio::fs::write(&cookbook_path, COOKBOOK).await.unwrap();
 
+    common::wait_for_bindable(LISTEN_ADDR).await;
     let mut proxy_process = tokio::process::Command::new(llamesh_binary(&root))
         .arg("--config")
         .arg(&config_path)
@@ -102,7 +103,7 @@ async fn instances_listening_on_ipv6_addresses_serve_requests() {
         .spawn()
         .expect("failed to start proxy");
     assert!(
-        wait_for_ready(BASE_URL).await,
+        wait_for_ready(&mut proxy_process, BASE_URL).await,
         "proxy failed to become ready"
     );
 

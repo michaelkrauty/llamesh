@@ -75,6 +75,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9200").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -85,7 +86,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9200").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9200").await,
         "Proxy failed to become ready"
     );
 

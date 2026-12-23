@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod cancellation;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::time::sleep;
@@ -70,11 +72,19 @@ wait $PID
 }
 
 pub async fn cleanup_procs(pattern: &str) {
-    let _ = tokio::process::Command::new("pkill")
+    let output = tokio::process::Command::new("pkill")
         .arg("-f")
         .arg(pattern)
         .output()
-        .await;
+        .await
+        .expect("failed to run pkill");
+    // Exit 1 with no diagnostics is the normal case: no stale process.
+    assert!(
+        output.status.success() || (output.status.code() == Some(1) && output.stderr.is_empty()),
+        "pkill {pattern}: {}: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 pub async fn cleanup_by_port_range_pattern(port_pattern: &str) {
@@ -82,11 +92,7 @@ pub async fn cleanup_by_port_range_pattern(port_pattern: &str) {
     // e.g. port_pattern = "1300[0-9]"
     // match "--port 1300[0-9]"
     let full_pattern = format!("mock_llama_server.*--port {port_pattern}");
-    let _ = tokio::process::Command::new("pkill")
-        .arg("-f")
-        .arg(&full_pattern)
-        .output()
-        .await;
+    cleanup_procs(&full_pattern).await;
 }
 
 pub async fn graceful_stop(child: &mut tokio::process::Child) {
@@ -117,16 +123,43 @@ pub async fn reset_metrics_file(root: &Path, suffix: &str) -> PathBuf {
     path
 }
 
-pub async fn wait_for_ready(base_url: &str) -> bool {
+/// Sending a termination signal does not mean the old listener has closed.
+pub async fn wait_for_bindable(addr: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(_) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("cannot bind {addr}: {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("test address {addr} still occupied after cleanup"));
+}
+
+pub async fn wait_for_ready(child: &mut tokio::process::Child, base_url: &str) -> bool {
+    let mut running = || match child.try_wait().expect("check proxy status") {
+        Some(status) => {
+            eprintln!("proxy for {base_url} exited during startup: {status}");
+            false
+        }
+        None => true,
+    };
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(1))
         .build()
         .unwrap();
 
     for _ in 0..60 {
+        if !running() {
+            return false;
+        }
         if let Ok(resp) = client.get(format!("{base_url}/healthz")).send().await {
             if resp.status().is_success() {
-                return true;
+                return running();
             }
         }
         sleep(Duration::from_millis(500)).await;

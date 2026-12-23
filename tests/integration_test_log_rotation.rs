@@ -139,6 +139,7 @@ async fn run_node(root: &Path) -> Run {
         .unwrap();
     tokio::fs::write(&cookbook_path, COOKBOOK).await.unwrap();
 
+    common::wait_for_bindable(LISTEN_ADDR).await;
     let mut proxy_process = tokio::process::Command::new(llamesh_binary(root))
         .arg("--config")
         .arg(&config_path)
@@ -148,7 +149,7 @@ async fn run_node(root: &Path) -> Run {
         .kill_on_drop(true)
         .spawn()
         .expect("failed to start proxy");
-    let ready = wait_for_ready(BASE_URL).await;
+    let ready = wait_for_ready(&mut proxy_process, BASE_URL).await;
     graceful_stop(&mut proxy_process).await;
 
     let mut files: Vec<String> = std::fs::read_dir(&log_dir)

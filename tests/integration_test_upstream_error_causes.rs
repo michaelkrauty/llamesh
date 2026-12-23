@@ -104,6 +104,7 @@ async fn failed_request(node: &Node, env: &[(&str, &str)]) -> (StatusCode, Strin
     tokio::fs::write(&cookbook_path, COOKBOOK).await.unwrap();
 
     cleanup_by_port_range_pattern(node.port_pattern).await;
+    common::wait_for_bindable(node.listen_addr).await;
     let mut child = tokio::process::Command::new(llamesh_binary(&root))
         .arg("--config")
         .arg(&config_path)
@@ -114,7 +115,7 @@ async fn failed_request(node: &Node, env: &[(&str, &str)]) -> (StatusCode, Strin
         .expect("failed to start llamesh");
 
     let base_url = format!("http://{}", node.listen_addr);
-    let outcome = if wait_for_ready(&base_url).await {
+    let outcome = if wait_for_ready(&mut child, &base_url).await {
         let response = reqwest::Client::new()
             .post(format!("{base_url}/v1/chat/completions"))
             .json(&serde_json::json!({

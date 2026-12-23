@@ -198,7 +198,7 @@ impl PortPool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::PortRange;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -209,7 +209,7 @@ mod tests {
         free_test_ports(1).await.remove(0)
     }
 
-    async fn free_test_ports(count: usize) -> Vec<u16> {
+    pub(in crate::node_state) async fn free_test_ports(count: usize) -> Vec<u16> {
         loop {
             let start = NEXT_TEST_PORT.fetch_add(count + 1, Ordering::SeqCst);
             if start + count >= 32_000 {

@@ -6058,13 +6058,14 @@ models:
 
     #[tokio::test]
     async fn test_get_available_port_skips_occupied() {
+        let ports = port_pool::tests::free_test_ports(2).await;
+        let (first, second) = (ports[0], ports[1]);
         let mut config = minimal_node_config();
-        // Use a safe range for this test
         config.llama_cpp_ports = Some(crate::config::LlamaCppPorts {
             ports: None,
             ranges: Some(vec![crate::config::PortRange {
-                start: 30000,
-                end: 30005,
+                start: first,
+                end: second,
             }]),
         });
 
@@ -6074,20 +6075,13 @@ models:
             .await
             .unwrap();
 
-        // Bind port 30000 manually
-        let port = 30000;
-        let _listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        let _occupied = tokio::net::TcpListener::bind(("127.0.0.1", first))
             .await
-            .expect("Failed to bind test port");
-
-        // The first port in range is 30000. It should be skipped.
+            .unwrap();
         let picked = state.get_available_port().await.unwrap().handoff();
-        assert_ne!(picked, port);
-        assert_eq!(picked, 30001);
-
-        // Verify port_pool reservations
-        assert!(state.port_pool.is_reserved(30001).await);
-        assert!(!state.port_pool.is_reserved(30000).await);
+        assert_eq!(picked, second);
+        assert!(state.port_pool.is_reserved(second).await);
+        assert!(!state.port_pool.is_reserved(first).await);
     }
 
     #[tokio::test]

@@ -39,7 +39,7 @@ async fn send_with_retry(
 async fn test_stress_basic() {
     cleanup_procs("mock_server_stress.sh").await;
     cleanup_procs("config_stress.yaml").await;
-    cleanup_by_port_range_pattern("132[0-4][0-9]").await;
+    cleanup_by_port_range_pattern("1324[0-9]").await;
     let root = std::env::current_dir().unwrap();
     let mock_script = setup_mock_script(&root, "stress").await;
     let config_path = root.join("tests/config_stress.yaml");
@@ -62,7 +62,7 @@ model_defaults:
   max_wait_in_queue_ms: 10000
 llama_cpp_ports:
   ranges:
-    - start: 13200
+    - start: 13240
       end: 13249
 llama_cpp:
   repo_url: ""
@@ -95,6 +95,7 @@ http:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9096").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -105,7 +106,7 @@ http:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9096").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9096").await,
         "Proxy failed to become ready"
     );
 

@@ -9,6 +9,29 @@ use common::{
 };
 
 #[tokio::test]
+async fn stale_listener_cannot_make_an_exited_proxy_ready() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let bindable = common::wait_for_bindable(&addr);
+    tokio::pin!(bindable);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut bindable)
+            .await
+            .is_err()
+    );
+
+    let server = tokio::spawn(async move {
+        let app = axum::Router::new().route("/healthz", axum::routing::get(|| async { "ok" }));
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut child = tokio::process::Command::new("true").spawn().unwrap();
+    child.wait().await.unwrap();
+    assert!(!wait_for_ready(&mut child, &format!("http://{addr}")).await);
+    server.abort();
+    bindable.await;
+}
+
+#[tokio::test]
 async fn test_standalone_proxy() {
     cleanup_procs("mock_server_standalone.sh").await;
     cleanup_procs("config_standalone.yaml").await;
@@ -85,6 +108,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9190").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -95,7 +119,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9190").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9190").await,
         "Proxy failed to become ready"
     );
 
@@ -372,6 +396,7 @@ models:
         .unwrap();
 
     // Start Node A
+    common::wait_for_bindable("127.0.0.1:9192").await;
     let mut process_a = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_a_path)
@@ -382,6 +407,7 @@ models:
         .expect("Failed to start proxy A");
 
     // Start Node B
+    common::wait_for_bindable("127.0.0.1:9193").await;
     let mut process_b = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_b_path)
@@ -392,11 +418,11 @@ models:
         .expect("Failed to start proxy B");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9192").await,
+        wait_for_ready(&mut process_a, "http://127.0.0.1:9192").await,
         "Node A failed to ready"
     );
     assert!(
-        wait_for_ready("http://127.0.0.1:9193").await,
+        wait_for_ready(&mut process_b, "http://127.0.0.1:9193").await,
         "Node B failed to ready"
     );
 
@@ -519,6 +545,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9094").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -529,7 +556,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9094").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9094").await,
         "Proxy failed to become ready"
     );
 
@@ -672,6 +699,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9195").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -682,7 +710,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9195").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9195").await,
         "Proxy failed to become ready"
     );
 
@@ -884,6 +912,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9197").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -896,7 +925,7 @@ models:
     // Wait for ready - this triggers instance startup which runs health check
     // If auth fix works, this should succeed. If not, it will timeout/fail.
     assert!(
-        wait_for_ready("http://127.0.0.1:9197").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9197").await,
         "Proxy failed to become ready (likely auth issue)"
     );
 
@@ -1021,6 +1050,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9198").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -1031,7 +1061,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9198").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9198").await,
         "Proxy failed to become ready"
     );
 
@@ -1167,6 +1197,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9199").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -1177,7 +1208,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9199").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9199").await,
         "Proxy failed to become ready"
     );
 
@@ -1321,6 +1352,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9201").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -1331,7 +1363,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9201").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9201").await,
         "Proxy failed to become ready"
     );
 
