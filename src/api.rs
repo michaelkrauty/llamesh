@@ -1066,6 +1066,13 @@ async fn handle_noise_gossip(
     peer_node_id: &str,
     remote_addr: SocketAddr,
 ) -> axum::response::Response {
+    if !state.config.cluster.enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "Cluster mode is disabled"})),
+        )
+            .into_response();
+    }
     match serde_json::from_slice::<cluster::GossipMessage>(body) {
         Ok(msg) => {
             if msg.origin.node_id != peer_node_id {

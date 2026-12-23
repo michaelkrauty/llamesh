@@ -157,6 +157,10 @@ impl Peer {
                     }
                 }
             }),
+        )
+        .route(
+            "/cluster/gossip",
+            post(|| async { axum::Json(json!({"status": "ok"})) }),
         );
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
@@ -264,8 +268,9 @@ impl Harness {
                 "binary_path": binary, "branch": "master", "build_args": [],
                 "build_command_args": [], "auto_update_interval_seconds": 0, "enabled": false},
             // handle_gossip still accepts the explicit fixture advertisements;
-            // disabling its loop ensures no later capacity notification exists.
-            "cluster": {"enabled": false, "peers": [], "gossip_interval_seconds": 60,
+            // use a long gossip interval with no seeds/mDNS so no periodic
+            // tick or capacity pulse runs during the test window.
+            "cluster": {"enabled": true, "peers": [], "gossip_interval_seconds": 3600,
                 "noise": {"enabled": false}, "discovery": {"mdns": false}},
             "http": {"request_body_limit_bytes": 1048576, "idle_timeout_seconds": 60}
         });

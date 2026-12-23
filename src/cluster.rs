@@ -131,6 +131,159 @@ async fn reconcile_gossip_url_circuits(
     tracked.extend(current);
 }
 
+struct GossipRound {
+    own_address: String,
+    targets: HashSet<String>,
+    url_to_node_id: HashMap<String, String>,
+    known_peers_info: Vec<PeerInfo>,
+}
+
+/// Prune peers that have been silent past the expiry window and clean up their
+/// per-peer bookkeeping. Returns the pruned node IDs.
+async fn prune_dead_peers(state: &NodeState, now: u64) -> Vec<String> {
+    let prune_timeout = state.peer_prune_secs();
+    {
+        let peers = state.peers.read().await;
+        if !peers
+            .values()
+            .any(|peer| now.saturating_sub(peer.last_seen) > prune_timeout)
+        {
+            return Vec::new();
+        }
+    }
+
+    let pruned = {
+        let mut peers = state.peers.write().await;
+        let pruned: Vec<String> = peers
+            .iter()
+            .filter(|(_, peer)| now.saturating_sub(peer.last_seen) > prune_timeout)
+            .map(|(node_id, _)| node_id.clone())
+            .collect();
+        if pruned.is_empty() {
+            return pruned;
+        }
+
+        for node_id in &pruned {
+            peers.remove(node_id);
+            info!(peer_node_id = %node_id, "Pruning dead peer after expiry window");
+        }
+        {
+            let mut logged = state.logged_peer_versions.lock().unwrap();
+            for node_id in &pruned {
+                logged.remove(node_id);
+            }
+        }
+        // Forget pruned circuits while still holding the peers lock so a
+        // rejoining peer cannot recreate its circuit before cleanup runs.
+        state.circuit_breaker.forget(&pruned).await;
+        pruned
+    };
+
+    {
+        let mut pending = state.peer_pending_forwards.write().await;
+        for node_id in &pruned {
+            if pending
+                .get(node_id)
+                .is_some_and(|count| count.load(std::sync::atomic::Ordering::Relaxed) == 0)
+            {
+                pending.remove(node_id);
+            }
+        }
+    }
+
+    pruned
+}
+
+async fn prepare_gossip_round(
+    state: &NodeState,
+    own_address: &str,
+    now: u64,
+    url_circuit_keys: &mut HashSet<String>,
+) -> GossipRound {
+    prune_dead_peers(state, now).await;
+
+    let default_https = cluster_default_https(&state.config);
+    let own_address = canonicalize_peer_url(own_address, default_https);
+    let stale_timeout = state.peer_timeout_secs();
+
+    // Collect all targets: seeds + mDNS-discovered + known peers
+    let mut targets = HashSet::new();
+    for seed in &state.config.cluster.peers {
+        let url = canonicalize_peer_url(seed, default_https);
+        if !url.is_empty() {
+            targets.insert(url);
+        }
+    }
+
+    // Add mDNS-discovered peers
+    if let Some(ref discovery) = state.discovery {
+        for addr in discovery.get_peer_addrs() {
+            let url = canonicalize_peer_url(&addr, default_https);
+            if !url.is_empty() {
+                targets.insert(url);
+            }
+        }
+    }
+
+    let mut known_peers_info = Vec::new();
+    // Map canonical URL -> node_id so circuit breaker keys match routing (which uses node_id)
+    let mut url_to_node_id: HashMap<String, String> = HashMap::new();
+    let mut known_node_ids = HashSet::new();
+
+    {
+        let peers = state.peers.read().await;
+        for peer in peers.values() {
+            if peer.node_id == state.config.node_id {
+                continue;
+            }
+            let peer_url = canonicalize_peer_url(&peer.address, default_https);
+            if !peer_url.is_empty() {
+                targets.insert(peer_url.clone());
+                // If a node was renamed at the same endpoint while the old entry
+                // has not yet been pruned, prefer the fresher peer for URL lookup.
+                let prefer = url_to_node_id
+                    .get(&peer_url)
+                    .and_then(|existing_id| peers.get(existing_id))
+                    .is_none_or(|existing| peer.last_seen >= existing.last_seen);
+                if prefer {
+                    url_to_node_id.insert(peer_url.clone(), peer.node_id.clone());
+                }
+            }
+            known_node_ids.insert(peer.node_id.clone());
+
+            // Omit stale peers from transitive advertisements so dead peers are
+            // not resurrected on restarted nodes.
+            if !peer_url.is_empty() && now.saturating_sub(peer.last_seen) <= stale_timeout {
+                known_peers_info.push(PeerInfo {
+                    node_id: peer.node_id.clone(),
+                    address: peer_url,
+                });
+            }
+        }
+
+        // Still holding the peers lock, so no peer, and so no node-id
+        // circuit, can appear between reading the known node ids and
+        // removing URL circuits; a node id is an arbitrary string and
+        // could equal a URL gossip once used as a key.
+        reconcile_gossip_url_circuits(
+            &state.circuit_breaker,
+            url_circuit_keys,
+            &targets,
+            &url_to_node_id,
+            &known_node_ids,
+            &own_address,
+        )
+        .await;
+    }
+
+    GossipRound {
+        own_address,
+        targets,
+        url_to_node_id,
+        known_peers_info,
+    }
+}
+
 pub async fn start_gossip_loop(state: Arc<NodeState>) {
     if !state.config.cluster.enabled {
         return;
@@ -174,64 +327,17 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
         let my_state = state.get_gossip_peer_state().await;
         let mut sends = Vec::new();
 
-        // Collect all targets: seeds + mDNS-discovered + known peers
-        let mut targets = std::collections::HashSet::new();
-        for seed in &state.config.cluster.peers {
-            targets.insert(seed.clone());
-        }
-
-        // Add mDNS-discovered peers
-        if let Some(ref discovery) = state.discovery {
-            for addr in discovery.get_peer_addrs() {
-                // mDNS gives us "ip:port", need to add scheme
-                let url = if addr.contains("://") {
-                    addr
-                } else {
-                    format!("http://{addr}")
-                };
-                targets.insert(url);
-            }
-        }
-
-        let mut known_peers_info = Vec::new();
-        // Map URL -> node_id so circuit breaker keys match routing (which uses node_id)
-        let mut url_to_node_id: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        let mut known_node_ids = HashSet::new();
-
-        {
-            let peers = state.peers.read().await;
-            for peer in peers.values() {
-                // peer.address might be the base URL, e.g. "http://node-b:8080"
-                targets.insert(peer.address.clone());
-                url_to_node_id.insert(peer.address.clone(), peer.node_id.clone());
-                known_node_ids.insert(peer.node_id.clone());
-
-                known_peers_info.push(PeerInfo {
-                    node_id: peer.node_id.clone(),
-                    address: peer.address.clone(),
-                });
-            }
-
-            // Still holding the peers lock, so no peer, and so no node-id
-            // circuit, can appear between reading the known node ids and
-            // removing URL circuits; a node id is an arbitrary string and
-            // could equal a URL gossip once used as a key.
-            reconcile_gossip_url_circuits(
-                &state.circuit_breaker,
-                &mut url_circuit_keys,
-                &targets,
-                &url_to_node_id,
-                &known_node_ids,
-                &my_state.address,
-            )
-            .await;
-        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let round =
+            prepare_gossip_round(&state, &my_state.address, now, &mut url_circuit_keys).await;
 
         // Gossip to all targets
-        for peer_url in targets {
+        for peer_url in round.targets {
             // Don't gossip to self
-            if peer_url == my_state.address {
+            if peer_url == round.own_address {
                 continue;
             }
 
@@ -242,7 +348,7 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
 
             let message = GossipMessage {
                 origin: my_state.clone(),
-                known_peers: known_peers_info.clone(),
+                known_peers: round.known_peers_info.clone(),
             };
 
             // Acquire semaphore permit to limit concurrent tasks (with timeout).
@@ -268,11 +374,12 @@ pub async fn start_gossip_loop(state: Arc<NodeState>) {
             };
             // Use node_id as circuit breaker key to match routing code,
             // falling back to URL for seed peers we haven't heard from yet
-            let cb_key = url_to_node_id
+            let cb_key = round
+                .url_to_node_id
                 .get(&peer_url)
                 .cloned()
                 .unwrap_or_else(|| peer_url.clone());
-            let expected_node_id = url_to_node_id.get(&peer_url).cloned();
+            let expected_node_id = round.url_to_node_id.get(&peer_url).cloned();
             let circuit_breaker = state.circuit_breaker.clone();
             let capacity_notify = state.capacity_notify.clone();
             // Gossip always sends regardless of circuit state — it is the
@@ -428,6 +535,10 @@ pub async fn handle_gossip(
     maybe_socket: Option<ConnectInfo<std::net::SocketAddr>>,
     TimedJson(msg): TimedJson<GossipMessage>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !state.config.cluster.enabled {
+        return Err((StatusCode::FORBIDDEN, "Cluster mode is disabled".into()));
+    }
+
     let cluster_tls_enabled = state
         .config
         .cluster_tls
@@ -535,20 +646,79 @@ fn is_loopback_address(url: &str) -> bool {
         || host == "[::1]"
 }
 
-/// Compare configured URLs without guessing DNS aliases or dropping meaningful
-/// scheme, port, or path differences. Bare peer addresses imply HTTP.
-fn same_peer_url(left: &str, right: &str) -> bool {
-    matches!((parse_peer_url(left), parse_peer_url(right)), (Some(left), Some(right)) if left == right)
+fn cluster_default_https(config: &crate::config::NodeConfig) -> bool {
+    config.cluster_tls.as_ref().is_some_and(|c| c.enabled)
+        || config.server_tls.as_ref().is_some_and(|t| t.enabled)
 }
 
-fn parse_peer_url(address: &str) -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(&if address.contains("://") {
-        address.to_string()
+fn parse_peer_url_with_default_scheme(address: &str, default_https: bool) -> Option<reqwest::Url> {
+    let trimmed = address.trim();
+    let url = reqwest::Url::parse(&if trimmed.contains("://") {
+        trimmed.to_string()
     } else {
-        format!("http://{address}")
+        let scheme = if default_https { "https" } else { "http" };
+        format!("{scheme}://{trimmed}")
     })
     .ok()?;
     matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// Compare configured URLs without guessing DNS aliases or dropping meaningful
+/// scheme, port, or path differences. Bare peer addresses default to `https://`
+/// when `default_https` is set and `http://` otherwise.
+fn same_peer_url(left: &str, right: &str, default_https: bool) -> bool {
+    matches!(
+        (
+            parse_peer_url_with_default_scheme(left, default_https),
+            parse_peer_url_with_default_scheme(right, default_https),
+        ),
+        (Some(left), Some(right)) if left == right
+    )
+}
+
+fn parse_peer_url(address: &str) -> Option<reqwest::Url> {
+    parse_peer_url_with_default_scheme(address, false)
+}
+
+/// Canonicalize a peer base URL for consistent target deduplication,
+/// self-skip comparison, circuit-breaker/node-ID lookup, and HTTP/Noise sends.
+fn canonicalize_peer_url(address: &str, default_https: bool) -> String {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(url) = parse_peer_url_with_default_scheme(trimmed, default_https) {
+        let serialized = url.as_str();
+        return if url.query().is_none() && url.fragment().is_none() {
+            serialized.trim_end_matches('/').to_string()
+        } else {
+            serialized.to_string()
+        };
+    }
+    if trimmed.contains("://") {
+        trimmed.trim_end_matches('/').to_string()
+    } else {
+        let scheme = if default_https { "https" } else { "http" };
+        format!("{scheme}://{}", trimmed.trim_end_matches('/'))
+    }
+}
+
+/// Whether `peer_version` must be rejected under the configured
+/// `cluster.version_mismatch_action` policy.
+pub fn is_peer_version_rejected(action: &str, peer_version: &str) -> bool {
+    let local_version = env!("CARGO_PKG_VERSION");
+    if peer_version == local_version {
+        return false;
+    }
+    match action {
+        "reject_any" => true,
+        "reject_major" => {
+            let local_major = local_version.split('.').next().unwrap_or("0");
+            let peer_major = peer_version.split('.').next().unwrap_or("0");
+            local_major != peer_major
+        }
+        _ => false,
+    }
 }
 
 fn source_peer_url(advertised: &str, source: std::net::SocketAddr) -> Option<String> {
@@ -595,6 +765,14 @@ pub async fn process_gossip_message(
     msg: GossipMessage,
     source_addr: Option<std::net::SocketAddr>,
 ) {
+    if msg.origin.node_id == state.config.node_id {
+        debug!(
+            node_id = %msg.origin.node_id,
+            "Ignoring self-origin gossip message"
+        );
+        return;
+    }
+
     let mut peers = state.peers.write().await;
     let mut peer_state = msg.origin;
     let now = std::time::SystemTime::now()
@@ -602,12 +780,7 @@ pub async fn process_gossip_message(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     if let Some(existing) = peers.get(&peer_state.node_id) {
-        let timeout = state
-            .config
-            .cluster
-            .gossip_interval_seconds
-            .saturating_mul(3)
-            .max(15);
+        let timeout = state.peer_timeout_secs();
         let ordered = |peer: &PeerState| peer.gossip_epoch != 0 && peer.gossip_seq != 0;
         let newer = !ordered(existing)
             || (ordered(&peer_state)
@@ -629,16 +802,7 @@ pub async fn process_gossip_message(
     let local_version = env!("CARGO_PKG_VERSION");
     if peer_state.version != local_version {
         let action = &state.config.cluster.version_mismatch_action;
-
-        // Extract major version for comparison
-        let local_major = local_version.split('.').next().unwrap_or("0");
-        let peer_major = peer_state.version.split('.').next().unwrap_or("0");
-
-        let should_reject = match action.as_str() {
-            "reject_any" => true,
-            "reject_major" => local_major != peer_major,
-            _ => false, // "warn" or any other value
-        };
+        let should_reject = is_peer_version_rejected(action, &peer_state.version);
 
         // Edge-trigger the mismatch log. This handler runs on every inbound
         // gossip (once per `gossip_interval_seconds` per peer), so logging on
@@ -675,6 +839,11 @@ pub async fn process_gossip_message(
         }
 
         if should_reject {
+            let removed = peers.remove(&peer_state.node_id).is_some();
+            if removed {
+                drop(peers);
+                state.capacity_notify.notify_waiters();
+            }
             return; // Don't process this gossip message
         }
     } else {
@@ -691,6 +860,14 @@ pub async fn process_gossip_message(
     // Update the origin peer with local timestamp
     peer_state.last_seen = now;
 
+    let default_https = cluster_default_https(&state.config);
+    if !is_loopback_address(&peer_state.address) && !peer_state.address.contains("://") {
+        let canonical = canonicalize_peer_url(&peer_state.address, default_https);
+        if !canonical.is_empty() {
+            peer_state.address = canonical;
+        }
+    }
+
     // Handle loopback address resolution
     // This handles the case where a peer has public_url unset and gossips 127.0.0.1
     if is_loopback_address(&peer_state.address) {
@@ -706,7 +883,7 @@ pub async fn process_gossip_message(
                         .cluster
                         .peers
                         .iter()
-                        .any(|seed| same_peer_url(seed, &existing.address)))
+                        .any(|seed| same_peer_url(seed, &existing.address, default_https)))
             {
                 debug!(
                     "Preserving existing address {} for peer {} (gossiped address {} is loopback)",
@@ -720,13 +897,17 @@ pub async fn process_gossip_message(
         // 2. Check if this peer matches one of our configured seed peers
         if !resolved {
             for seed_url in &state.config.cluster.peers {
-                let seed_host = extract_host_from_url(seed_url);
-                if seed_host == peer_state.node_id && !is_loopback_address(seed_url) {
+                let canonical_seed = canonicalize_peer_url(seed_url, default_https);
+                if canonical_seed.is_empty() {
+                    continue;
+                }
+                let seed_host = extract_host_from_url(&canonical_seed);
+                if seed_host == peer_state.node_id && !is_loopback_address(&canonical_seed) {
                     debug!(
                         "Using seed peer address {} for peer {} (gossiped address {} is loopback)",
-                        seed_url, peer_state.node_id, peer_state.address
+                        canonical_seed, peer_state.node_id, peer_state.address
                     );
-                    peer_state.address = seed_url.clone();
+                    peer_state.address = canonical_seed;
                     resolved = true;
                     break;
                 }
@@ -775,9 +956,13 @@ pub async fn process_gossip_message(
 
         // If we don't know this peer, insert a placeholder so we start gossiping to it
         if !peers.contains_key(&info.node_id) {
+            let address = canonicalize_peer_url(&info.address, default_https);
+            if address.is_empty() {
+                continue;
+            }
             info!(
                 "Discovered new peer {} at {} via gossip",
-                info.node_id, info.address
+                info.node_id, address
             );
             // Use current timestamp to prevent immediate timeout of placeholder peers.
             // Before this fix, last_seen: 0 would cause `now - 0 > timeout` to always be true.
@@ -789,7 +974,7 @@ pub async fn process_gossip_message(
                 info.node_id.clone(),
                 PeerState {
                     node_id: info.node_id,
-                    address: info.address,
+                    address,
                     address_from_source: false,
                     version: "unknown".to_string(),
                     // Not yet heard from directly; filled in on first gossip.
@@ -1241,7 +1426,16 @@ mod tests {
         let parsed_wire = serde_json::to_value(&parsed).unwrap();
         assert_eq!(parsed_wire["gossip_epoch"], 0);
         assert_eq!(parsed_wire["gossip_seq"], 0);
-        let receiver = address_test_state(&[]).await;
+        let mut receiver_config = minimal_node_config();
+        receiver_config.node_id = "node-receiver".into();
+        receiver_config.cluster.noise.enabled = false;
+        let receiver = NodeState::new(
+            receiver_config.clone(),
+            Cookbook { models: vec![] },
+            BuildManager::new(receiver_config.llama_cpp),
+        )
+        .await
+        .unwrap();
         process_gossip_message(
             &receiver,
             GossipMessage {
@@ -1821,8 +2015,9 @@ mod tests {
             ("HTTPS://PEER:443/mesh", "https://peer/mesh"),
             ("[2001:db8::1]:8080", "http://[2001:db8::1]:8080/"),
         ] {
-            assert!(same_peer_url(left, right));
+            assert!(same_peer_url(left, right, false));
         }
+        assert!(same_peer_url("peer:8443", "https://peer:8443/", true));
         for right in [
             "https://peer:80/mesh",
             "http://peer:8080/mesh",
@@ -1830,9 +2025,9 @@ mod tests {
             "http://peer/mesh?token=value",
             "http://other/mesh",
         ] {
-            assert!(!same_peer_url("http://peer/mesh", right));
+            assert!(!same_peer_url("http://peer/mesh", right, false));
         }
-        assert!(!same_peer_url("http://[", "http://["));
+        assert!(!same_peer_url("http://[", "http://[", false));
     }
 
     #[test]
@@ -1855,5 +2050,332 @@ mod tests {
             .as_deref(),
             Some("http://192.0.2.1:8080")
         );
+    }
+
+    #[tokio::test]
+    async fn handle_gossip_rejects_when_cluster_disabled() {
+        let mut config = minimal_node_config();
+        config.cluster.enabled = false;
+        config.cluster.noise.enabled = false;
+        let build_manager = BuildManager::new(config.llama_cpp.clone());
+        let state = Arc::new(
+            NodeState::new(config, Cookbook { models: vec![] }, build_manager)
+                .await
+                .unwrap(),
+        );
+
+        let msg = GossipMessage {
+            origin: peer_state_with_version("peer-a", env!("CARGO_PKG_VERSION")),
+            known_peers: vec![],
+        };
+        let err = handle_gossip(State(state.clone()), None, None, TimedJson(msg))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+        assert!(state.peers.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn process_gossip_ignores_self_origin() {
+        let state = address_test_state(&[]).await;
+        let mut origin = peer_state_with_version(&state.config.node_id, env!("CARGO_PKG_VERSION"));
+        origin.address = "http://192.0.2.10:8080".into();
+        process_gossip_message(
+            &state,
+            GossipMessage {
+                origin,
+                known_peers: vec![PeerInfo {
+                    node_id: "transitive-peer".into(),
+                    address: "http://192.0.2.11:8080".into(),
+                }],
+            },
+            Some("192.0.2.10:50000".parse().unwrap()),
+        )
+        .await;
+        assert!(state.peers.read().await.is_empty());
+    }
+
+    #[test]
+    fn canonicalize_peer_url_normalizes_bare_seeds_and_defaults() {
+        assert_eq!(
+            canonicalize_peer_url("other-node.example.com:8080", false),
+            "http://other-node.example.com:8080"
+        );
+        assert_eq!(
+            canonicalize_peer_url("  other-node.example.com:8080/  ", false),
+            "http://other-node.example.com:8080"
+        );
+        assert_eq!(
+            canonicalize_peer_url("HTTP://Other-Node.Example.Com:8080/", false),
+            "http://other-node.example.com:8080"
+        );
+        assert_eq!(
+            canonicalize_peer_url("other-node.example.com:8443", true),
+            "https://other-node.example.com:8443"
+        );
+        assert_eq!(
+            canonicalize_peer_url("http://explicit.example:8080/", true),
+            "http://explicit.example:8080"
+        );
+        assert_eq!(
+            canonicalize_peer_url("[2001:db8::1]:8080/", false),
+            "http://[2001:db8::1]:8080"
+        );
+        assert_eq!(
+            canonicalize_peer_url("https://gateway.example:9443/mesh/", false),
+            "https://gateway.example:9443/mesh"
+        );
+        assert_eq!(canonicalize_peer_url("peer:80", false), "http://peer");
+        assert_eq!(canonicalize_peer_url("   ", false), "");
+    }
+
+    #[tokio::test]
+    async fn prepare_gossip_round_canonicalizes_bare_seeds_and_skips_self() {
+        let state = address_test_state(&[
+            "192.0.2.1:8080",
+            "http://192.0.2.1:8080/",
+            "127.0.0.1:8080",
+            "peer:8080",
+        ])
+        .await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // Direct gossip from 192.0.2.1 stores the canonical scheme URL.
+        let mut known = peer_state_with_version("node-b", env!("CARGO_PKG_VERSION"));
+        known.address = "http://192.0.2.1:8080".into();
+        process_gossip_message(
+            &state,
+            GossipMessage {
+                origin: known,
+                known_peers: vec![],
+            },
+            None,
+        )
+        .await;
+
+        // Loopback gossip matching bare seed "peer:8080" gets a scheme-qualified address.
+        let peer = receive_address(&state, "http://127.0.0.1:8080", None).await;
+        assert_eq!(peer.address, "http://peer:8080");
+
+        // Pre-seed a URL circuit for the bare seed's canonical form; it should be dropped
+        // once mapped to node-b's node_id.
+        state
+            .circuit_breaker
+            .record_failure("http://192.0.2.1:8080", false)
+            .await;
+        let mut tracked = HashSet::from(["http://192.0.2.1:8080".to_string()]);
+
+        let round = prepare_gossip_round(&state, "http://127.0.0.1:8080/", now, &mut tracked).await;
+        assert_eq!(round.own_address, "http://127.0.0.1:8080");
+        assert_eq!(
+            round.targets,
+            HashSet::from([
+                "http://192.0.2.1:8080".to_string(),
+                "http://127.0.0.1:8080".to_string(),
+                "http://peer:8080".to_string(),
+            ])
+        );
+        assert_eq!(
+            round
+                .url_to_node_id
+                .get("http://192.0.2.1:8080")
+                .map(String::as_str),
+            Some("node-b")
+        );
+        assert_eq!(
+            round
+                .url_to_node_id
+                .get("http://peer:8080")
+                .map(String::as_str),
+            Some("peer")
+        );
+        assert!(state.circuit_breaker.get_all_states().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn version_rejected_peer_is_evicted_from_peers() {
+        for (action, bad_version) in [("reject_any", "9.9.9"), ("reject_major", "99.0.0")] {
+            let mut config = minimal_node_config();
+            config.cluster.noise.enabled = false;
+            config.cluster.version_mismatch_action = action.into();
+            let state = NodeState::new(
+                config.clone(),
+                Cookbook { models: vec![] },
+                BuildManager::new(config.llama_cpp),
+            )
+            .await
+            .unwrap();
+
+            let mut good = peer_state_with_version("peer-upgrade", env!("CARGO_PKG_VERSION"));
+            good.supported_models = vec!["remote-model:default".into()];
+            good.gossip_epoch = 1;
+            good.gossip_seq = 1;
+            good.started_at_unix = 100;
+            process_gossip_message(
+                &state,
+                GossipMessage {
+                    origin: good,
+                    known_peers: vec![],
+                },
+                None,
+            )
+            .await;
+            assert!(state.peers.read().await.contains_key("peer-upgrade"));
+
+            // Peer restarts on an incompatible version: newer epoch replaces and evicts it.
+            let mut bad = peer_state_with_version("peer-upgrade", bad_version);
+            bad.supported_models = vec!["remote-model:default".into()];
+            bad.gossip_epoch = 2;
+            bad.gossip_seq = 1;
+            bad.started_at_unix = 200;
+            process_gossip_message(
+                &state,
+                GossipMessage {
+                    origin: bad,
+                    known_peers: vec![],
+                },
+                None,
+            )
+            .await;
+            assert!(
+                !state.peers.read().await.contains_key("peer-upgrade"),
+                "{action}: rejected peer should be evicted"
+            );
+            assert_eq!(
+                state
+                    .logged_peer_versions
+                    .lock()
+                    .unwrap()
+                    .get("peer-upgrade")
+                    .map(String::as_str),
+                Some(bad_version)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_gossip_round_excludes_stale_from_known_peers_and_prunes_dead_peers() {
+        let mut config = minimal_node_config();
+        config.cluster.noise.enabled = false;
+        config.cluster.circuit_breaker.failure_threshold = 1;
+        let state = NodeState::new(
+            config.clone(),
+            Cookbook { models: vec![] },
+            BuildManager::new(config.llama_cpp),
+        )
+        .await
+        .unwrap();
+
+        let now = 10_000u64;
+        let stale_timeout = state.peer_timeout_secs();
+        let prune_timeout = state.peer_prune_secs();
+
+        let mut fresh = peer_state_with_version("peer-fresh", env!("CARGO_PKG_VERSION"));
+        fresh.address = "http://192.0.2.1:8080".into();
+        fresh.last_seen = now - 1;
+
+        let mut stale = peer_state_with_version("peer-stale", env!("CARGO_PKG_VERSION"));
+        stale.address = "http://192.0.2.2:8080".into();
+        stale.last_seen = now - stale_timeout - 5;
+
+        let mut dead = peer_state_with_version("peer-dead", env!("CARGO_PKG_VERSION"));
+        dead.address = "http://192.0.2.3:8080".into();
+        dead.last_seen = now - prune_timeout - 5;
+
+        // Renamed peer sharing an endpoint with an older stale entry.
+        let mut old_name = peer_state_with_version("peer-old-name", env!("CARGO_PKG_VERSION"));
+        old_name.address = "http://192.0.2.4:8080".into();
+        old_name.last_seen = now - stale_timeout - 10;
+        let mut new_name = peer_state_with_version("peer-new-name", env!("CARGO_PKG_VERSION"));
+        new_name.address = "http://192.0.2.4:8080".into();
+        new_name.last_seen = now - 1;
+
+        {
+            let mut peers = state.peers.write().await;
+            for peer in [fresh, stale, dead, old_name, new_name] {
+                peers.insert(peer.node_id.clone(), peer);
+            }
+        }
+        state
+            .logged_peer_versions
+            .lock()
+            .unwrap()
+            .insert("peer-dead".into(), "0.0.1".into());
+        state
+            .circuit_breaker
+            .record_failure("peer-dead", false)
+            .await;
+        state
+            .circuit_breaker
+            .record_failure("peer-stale", false)
+            .await;
+        // Drop guard immediately so pending count is 0 (idle).
+        let _ = state.track_peer_forward("peer-dead").await;
+
+        let mut tracked = HashSet::new();
+        let round = prepare_gossip_round(&state, "http://127.0.0.1:8080", now, &mut tracked).await;
+
+        // Dead peer is pruned from peers, logged versions, circuit breaker, pending map, and targets.
+        {
+            let peers = state.peers.read().await;
+            assert!(peers.contains_key("peer-fresh"));
+            assert!(peers.contains_key("peer-stale"));
+            assert!(!peers.contains_key("peer-dead"));
+        }
+        assert!(!state
+            .logged_peer_versions
+            .lock()
+            .unwrap()
+            .contains_key("peer-dead"));
+        assert!(!state
+            .peer_pending_forwards
+            .read()
+            .await
+            .contains_key("peer-dead"));
+        let circuits = state.circuit_breaker.get_all_states().await;
+        assert!(!circuits.contains_key("peer-dead"));
+        assert!(circuits.contains_key("peer-stale"));
+
+        // Stale peer still receives gossip probes (so recovery works), but is not re-advertised.
+        assert!(round.targets.contains("http://192.0.2.1:8080"));
+        assert!(round.targets.contains("http://192.0.2.2:8080"));
+        assert!(!round.targets.contains("http://192.0.2.3:8080"));
+
+        let advertised: HashSet<&str> = round
+            .known_peers_info
+            .iter()
+            .map(|p| p.node_id.as_str())
+            .collect();
+        assert!(advertised.contains("peer-fresh"));
+        assert!(advertised.contains("peer-new-name"));
+        assert!(!advertised.contains("peer-stale"));
+        assert!(!advertised.contains("peer-dead"));
+        assert!(!advertised.contains("peer-old-name"));
+
+        // Renamed peer wins URL lookup over the stale entry at the same address.
+        assert_eq!(
+            round
+                .url_to_node_id
+                .get("http://192.0.2.4:8080")
+                .map(String::as_str),
+            Some("peer-new-name")
+        );
+
+        // A pruned peer can rejoin cleanly on fresh gossip.
+        let mut rejoined = peer_state_with_version("peer-dead", env!("CARGO_PKG_VERSION"));
+        rejoined.address = "http://192.0.2.3:8080".into();
+        process_gossip_message(
+            &state,
+            GossipMessage {
+                origin: rejoined,
+                known_peers: vec![],
+            },
+            None,
+        )
+        .await;
+        assert!(state.peers.read().await.contains_key("peer-dead"));
     }
 }

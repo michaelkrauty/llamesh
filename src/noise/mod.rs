@@ -52,6 +52,12 @@ pub enum NoiseError {
     #[error("Peer not allowed: {node_id} with key {key} is not in allowed_keys")]
     PeerNotAllowed { node_id: String, key: String },
 
+    #[error("Invalid peer node_id {node_id:?}: {reason}")]
+    InvalidNodeId {
+        node_id: String,
+        reason: &'static str,
+    },
+
     #[error("Token verification failed")]
     TokenVerificationFailed,
 

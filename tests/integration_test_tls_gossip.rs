@@ -204,7 +204,7 @@ llama_cpp:
   branch: unused
   auto_update_interval_seconds: 0
 cluster:
-  enabled: false
+  enabled: true
   peers: []
   gossip_interval_seconds: 1
   discovery: {{mdns: false}}

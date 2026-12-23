@@ -1161,7 +1161,19 @@ async fn collect_models(state: &NodeState) -> Vec<Value> {
 
     if state.config.cluster.enabled {
         let peers = state.peers.read().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let timeout = state.peer_timeout_secs();
+        let mismatch_action = state.config.cluster.version_mismatch_action.as_str();
         for peer in peers.values() {
+            if peer.node_id == state.config.node_id
+                || now.saturating_sub(peer.last_seen) > timeout
+                || crate::cluster::is_peer_version_rejected(mismatch_action, &peer.version)
+            {
+                continue;
+            }
             // Peer-owned models report the peer's own start time so the value is
             // consistent across every front-end node serving them; fall back to
             // this node's start time for older peers that don't advertise it.
@@ -4721,6 +4733,107 @@ mod tests {
         drop(outcome);
         assert_single_outcome(&capture.contents(), "request_abandoned");
         assert!(REQUESTS_ABANDONED.load(Ordering::Relaxed) > before);
+    }
+
+    #[tokio::test]
+    async fn models_endpoints_exclude_stale_version_rejected_and_self_peers() {
+        let config: crate::config::NodeConfig = serde_json::from_value(json!({
+            "node_id": "local-node", "listen_addr": "127.0.0.1:0",
+            "max_vram_mb": 1024, "max_sysmem_mb": 1024, "default_model": "unused",
+            "metrics_path": "/dev/null",
+            "model_defaults": {"max_instances_per_model": 1,
+                "max_concurrent_requests_per_instance": 1, "max_queue_size_per_model": 1},
+            "llama_cpp": {"enabled": false, "repo_url": "", "branch": "master",
+                "auto_update_interval_seconds": 0},
+            "cluster": {
+                "enabled": true,
+                "gossip_interval_seconds": 5,
+                "version_mismatch_action": "reject_any",
+                "noise": {"enabled": false},
+                "discovery": {"mdns": false}
+            },
+            "http": {"request_body_limit_bytes": 1024, "idle_timeout_seconds": 60}
+        }))
+        .unwrap();
+        let manager = crate::build_manager::BuildManager::new(config.llama_cpp.clone());
+        let state = Arc::new(
+            NodeState::new(config, crate::config::Cookbook { models: vec![] }, manager)
+                .await
+                .unwrap(),
+        );
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let timeout = state.peer_timeout_secs();
+        let template = state.get_self_peer_state().await;
+
+        let make_peer = |id: &str, version: &str, last_seen: u64, model: &str| {
+            let mut peer = template.clone();
+            peer.node_id = id.into();
+            peer.address = format!("http://{id}:8080");
+            peer.version = version.into();
+            peer.last_seen = last_seen;
+            peer.supported_models = vec![model.into()];
+            peer
+        };
+
+        {
+            let mut peers = state.peers.write().await;
+            for peer in [
+                make_peer(
+                    "peer-fresh",
+                    env!("CARGO_PKG_VERSION"),
+                    now,
+                    "fresh-model:default",
+                ),
+                make_peer(
+                    "peer-stale",
+                    env!("CARGO_PKG_VERSION"),
+                    now.saturating_sub(timeout + 10),
+                    "stale-model:default",
+                ),
+                make_peer("peer-bad-ver", "0.0.1", now, "incompatible-model:default"),
+                make_peer(
+                    "local-node",
+                    env!("CARGO_PKG_VERSION"),
+                    now,
+                    "self-injected:default",
+                ),
+            ] {
+                peers.insert(peer.node_id.clone(), peer);
+            }
+        }
+
+        let Json(listed) = list_models(State(state.clone()), HeaderMap::new())
+            .await
+            .unwrap();
+        let ids: Vec<&str> = listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["fresh-model:default"]);
+
+        assert!(get_model(
+            State(state.clone()),
+            Path("fresh-model:default".into()),
+            HeaderMap::new(),
+        )
+        .await
+        .is_ok());
+        for hidden in [
+            "stale-model:default",
+            "incompatible-model:default",
+            "self-injected:default",
+        ] {
+            let err = get_model(State(state.clone()), Path(hidden.into()), HeaderMap::new())
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, StatusCode::NOT_FOUND, "{hidden} should be 404");
+        }
     }
 }
 

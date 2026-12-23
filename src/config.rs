@@ -235,6 +235,17 @@ impl NodeConfig {
         // introduce. Only checked when cluster mode is on, since the gossip loop
         // (and these fields) are otherwise unused.
         if self.cluster.enabled {
+            if self.cluster.noise.enabled {
+                if let Err(reason) = crate::noise::known_peers::validate_node_id(&self.node_id) {
+                    return Err(anyhow::anyhow!(
+                        "node_id {:?} is invalid when cluster Noise is enabled: {}; \
+                         the known_peers file is whitespace-delimited with '#' comments.",
+                        self.node_id,
+                        reason
+                    ));
+                }
+            }
+
             if self.cluster.gossip_interval_seconds == 0 {
                 return Err(anyhow::anyhow!(
                     "cluster.gossip_interval_seconds is 0, but cluster mode is enabled; \
@@ -2055,6 +2066,47 @@ mod tests {
         let mut config = config_with_cluster(false, 5, 16);
         config.cluster.version_mismatch_action = "bogus".into();
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_node_id_when_cluster_noise_enabled() {
+        for bad_id in [
+            "",
+            "#node",
+            "node a",
+            "node\ta",
+            "node\na",
+            "node\r\na",
+            "node\u{00a0}a",
+            "node\0a",
+            "node\x1ba",
+        ] {
+            let mut config = config_with_cluster(true, 5, 16);
+            config.cluster.noise.enabled = true;
+            config.node_id = bad_id.into();
+            assert!(
+                config.validate().is_err(),
+                "node_id {bad_id:?} should be rejected when cluster Noise is enabled"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_accepts_valid_node_id_and_ignores_when_noise_or_cluster_disabled() {
+        let mut config = config_with_cluster(true, 5, 16);
+        config.cluster.noise.enabled = true;
+        config.node_id = "gpu_node-1.lan".into();
+        assert!(config.validate().is_ok());
+
+        for (cluster_enabled, noise_enabled) in [(true, false), (false, true), (false, false)] {
+            let mut config = config_with_cluster(cluster_enabled, 5, 16);
+            config.cluster.noise.enabled = noise_enabled;
+            config.node_id = "node with space".into();
+            assert!(
+                config.validate().is_ok(),
+                "cluster={cluster_enabled}, noise={noise_enabled} should not reject node_id"
+            );
+        }
     }
 
     #[test]

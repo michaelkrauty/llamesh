@@ -74,7 +74,7 @@ llama_cpp:
   build_command_args: []
   auto_update_interval_seconds: 0
 cluster:
-  enabled: false
+  enabled: true
   peers: []
   gossip_interval_seconds: 5
   discovery: {{mdns: false}}
