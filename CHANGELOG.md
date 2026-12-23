@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.3] - 2026-12-22
+
+### Fixed
+
+- Limit cold-start emergency eviction to startup failures with out-of-memory evidence (allocation error markers, `SIGKILL`, or exit code 137) and rate-limit repeated eviction attempts per launch-argument hash. Previously, any failed first start of a profile—such as a bad path, invalid flag, or port conflict—evicted every other instance on the node on every request.
+- Log `cold_oom_evict_stage2_drain_complete` only when all draining instances finish before the grace deadline, instead of logging completion after a drain timeout.
+- Serialize concurrent first-time spawns for profiles that have neither learned memory measurements nor configured memory estimates. Previously, concurrent unestimated spawns were admitted as requiring 0 MB and could bypass VRAM and system-memory guardrails together.
+
 ## [1.24.2] - 2026-12-22
 
 ### Fixed

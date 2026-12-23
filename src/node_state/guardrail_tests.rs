@@ -339,6 +339,83 @@ async fn premap_reservation_blocks_real_admission_and_cancellation_releases_it()
 }
 
 #[tokio::test]
+async fn unestimated_spawns_queue_until_cancellation_without_blocking_estimated_loads() {
+    let state = test_state(test_config()).await;
+    let mut unknown = profile("default", 0, 0);
+    unknown.estimated_vram_mb = None;
+    unknown.estimated_sysmem_mb = None;
+    let (entered, _release) = install_pause(&state.test_hooks.after_reserve);
+    let first_state = state.clone();
+    let first_profile = unknown.clone();
+    let first = tokio::spawn(async move {
+        first_state
+            .try_get_or_spawn("first", &first_profile, false, "test", false)
+            .await
+    });
+    wait_for_hook(entered, "first unestimated reservation").await;
+
+    let (entered, release) = install_pause(&state.test_hooks.after_enqueue);
+    let second_state = state.clone();
+    let second = tokio::spawn(async move {
+        second_state
+            .get_instance_for_model("second", &unknown, true, 0, None)
+            .await
+    });
+    wait_for_hook(entered, "second unestimated load queued").await;
+    release.send(()).unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(state.total_queue_length().await, 1);
+    assert!(state.needs_eviction.read().await.is_empty());
+    state
+        .plan_spawn(
+            &HashMap::new(),
+            "known",
+            &profile("known", 0, 100),
+            (0, 100),
+            AdmissionCheck::Spawn,
+        )
+        .await
+        .expect("estimated loads can proceed");
+
+    let (entered, _release) = install_pause(&state.test_hooks.after_reserve);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    wait_for_hook(entered, "second reservation after cancellation").await;
+    assert_eq!(state.spawn_reservations.profile_count("second:default"), 1);
+    second.abort();
+    assert!(second.await.unwrap_err().is_cancelled());
+    wait_for_empty_reservations(&state).await;
+}
+
+#[tokio::test]
+async fn unestimated_load_blocks_through_handoff_until_ready() {
+    let state = test_state(test_config()).await;
+    let mut first = state
+        .spawn_reservations
+        .reserve("first:default".into(), (0, 0), None);
+    let memory = first.memory();
+    first.handoff();
+    drop(first);
+    let instances = HashMap::new();
+    let next = profile("next", 0, 0);
+    let plan = || {
+        state.plan_spawn(
+            &instances,
+            "second",
+            &next,
+            (0, 0),
+            AdmissionCheck::QueueRecheck,
+        )
+    };
+    assert!(matches!(
+        plan().await,
+        Err(NodeError::UnestimatedLoadInProgress)
+    ));
+    memory.mark_ready();
+    assert!(plan().await.unwrap().victims.is_empty());
+}
+
+#[tokio::test]
 async fn pre_exec_resample_sees_external_vram_change_after_reservation() {
     let state = test_state(test_config()).await;
     let requested = profile("a", 400, 100);
@@ -651,6 +728,73 @@ async fn retirement_waiter(state: &NodeState) -> oneshot::Receiver<PendingQueueP
         VecDeque::from([QueueEntry { token: 17, tx }]),
     );
     rx
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_start_eviction_requires_oom_and_respects_cooldown() {
+    let mut config = test_config();
+    config.llama_cpp.binary_path = "sh".into();
+    config.shutdown_grace_period_seconds = 0;
+    let healthy = profile("default", 100, 0);
+    let cookbook = Cookbook {
+        models: vec![Model {
+            name: "healthy".into(),
+            description: None,
+            enabled: true,
+            profiles: vec![healthy.clone()],
+        }],
+    };
+    let state = test_state_with_cookbook(config, cookbook).await;
+    let capture = crate::test_support::capture_logs(tracing::Level::INFO);
+    let oom = "cudaErrorMemoryAllocation";
+    for (error, evict) in [("invalid argument", false), (oom, true), (oom, false)] {
+        let mut incumbents = Vec::new();
+        for active in [0, 1] {
+            let id = format!("healthy-{active}");
+            let mut inst = Instance::new(
+                id.clone(),
+                "healthy".into(),
+                healthy.id.clone(),
+                String::new(),
+                0,
+                args_hash_for_profile(&healthy),
+                false,
+            );
+            inst.in_flight_requests = active;
+            *inst.status.lock() = InstanceStatus::Ready;
+            attach_live_child(&inst);
+            let victim = Arc::new(RwLock::new(inst));
+            state.instances.write().await.insert(id, victim.clone());
+            incumbents.push(victim);
+        }
+
+        // Exit cleanly before readiness to avoid changing the crash counter.
+        let mut broken = profile("broken", 0, 0);
+        broken.max_wait_in_queue_ms = Some(0);
+        broken.llama_server_args = vec![
+            "-c".into(),
+            format!("echo '{error}' >&2"),
+            "--port".into(),
+            "0".into(),
+        ];
+        let result = state
+            .get_instance_for_model("broken", &broken, true, 0, None)
+            .await;
+        assert!(
+            matches!(result, Err(NodeError::SpawnFailuresExhausted)),
+            "{result:?}"
+        );
+        for victim in incumbents {
+            let inst = victim.read().await;
+            assert_eq!(inst.is_alive(), !evict, "{error}");
+            inst.stop().await.unwrap();
+        }
+        state.instances.write().await.clear();
+    }
+    let logs = capture.contents();
+    assert_eq!(logs.matches("cold_oom_evict_stage1").count(), 1);
+    assert_eq!(logs.matches("cold_oom_evict_stage2_timeout").count(), 1);
+    assert!(!logs.contains("cold_oom_evict_stage2_drain_complete"));
 }
 
 #[tokio::test]

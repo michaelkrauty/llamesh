@@ -344,10 +344,9 @@ async fn failed_load_is_handled_once_by_its_waiting_requests() {
         .find(|event| event["fields"]["event"] == "instance_startup_failed")
         .unwrap();
     assert!(
-        failure["fields"]["error"]
-            .as_str()
-            .unwrap()
-            .ends_with("llama-server reported: srv load_model: failed to load model (mock)"),
+        failure["fields"]["error"].as_str().unwrap().ends_with(
+            "llama-server reported: srv load_model: failed to load model (mock): out of memory"
+        ),
         "{failure}"
     );
     assert_eq!(h.events("event", "instance_ready").await, 1);

@@ -28,6 +28,13 @@ pub struct ReservationSnapshot {
 }
 
 impl ReservationSnapshot {
+    /// Includes both pending admissions and processes still loading after handoff.
+    pub fn has_unestimated_load(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| !entry.ready && entry.estimate == (0, 0))
+    }
+
     /// Number of spawns still pending admission for a `model:profile` key.
     pub fn profile_count(&self, key: &str) -> usize {
         self.entries

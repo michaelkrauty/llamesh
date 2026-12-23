@@ -169,7 +169,7 @@ async fn main() {
                 }
                 if std::fs::remove_file(&fail_file).is_ok() {
                     // In llama.cpp's log format, with an error-level line.
-                    eprintln!("0.00.100.000 E srv    load_model: failed to load model (mock)");
+                    eprintln!("0.00.100.000 E srv    load_model: failed to load model (mock): out of memory");
                     std::process::exit(1);
                 }
                 sleep(Duration::from_millis(50)).await;

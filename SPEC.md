@@ -1188,12 +1188,12 @@ Learned values are persisted in the metrics JSON file (at `metrics_path`) and ke
 
 ### Cold-Start OOM Recovery
 
-On cold start (unknown args hash), the system cannot predict memory requirements. The trigger is any spawn failure on cold-start instances (not specifically OOM detection). The following multi-stage recovery process handles this:
+On cold start (no learned memory for the launch arguments), only evidence of memory pressure triggers recovery: an allocation error in the server output, `SIGKILL`, or exit code 137. Other startup failures, such as an invalid flag or missing model file, do not trigger eviction. Each argument hash can start one recovery sequence per minute.
 
-1. **Attempt spawn**: The instance uses any cookbook memory estimates for admission and may pre-evict idle instances; without estimates, unknown memory cannot be reserved in advance.
-2. **Stage 1 (idle eviction)**: If spawn fails, evict all idle instances and retry.
-3. **Stage 2 (graceful eviction)**: If spawn still fails, drain all remaining instances (bounded by `shutdown_grace_period_seconds`), wait for in-flight requests to complete, evict all, and retry.
-4. **Stage 3 (wait for capacity)**: If spawn still fails after evicting everything, wait on a capacity notification for resources to become available.
+1. **Attempt spawn**: Admission uses cookbook memory estimates when available. If both memory estimates are zero, only one such load may proceed on a node until it becomes ready or exits. Estimated loads still use normal capacity checks.
+2. **Stage 1 (idle eviction)**: On a suspected OOM, evict all idle instances and retry.
+3. **Stage 2 (graceful eviction)**: If there were no idle instances or the retry also indicates OOM, drain remaining instances for up to `shutdown_grace_period_seconds`, evict them, and retry.
+4. **Other startup failures**: Back off between retries, bounded by the queue deadline.
 5. **Peer fallback**: If `consecutive_spawn_failures >= 3`, forward the request to a cluster peer that supports the model.
 6. **Failure**: If no peer can serve the request (or standalone mode), return `spawn_failures_exhausted` error with `Retry-After: 30`.
 
