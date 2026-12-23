@@ -213,8 +213,8 @@ pub struct NodeState {
     /// Pending spawn counts and process-lifetime memory commitments. Additions
     /// require `instances.write()`; the synchronous registry lock is a leaf.
     pub spawn_reservations: Arc<SpawnReservations>,
-    /// Last cold-start eviction attempt per launch configuration.
-    cold_oom_recoveries: Arc<parking_lot::Mutex<HashMap<String, Instant>>>,
+    /// Active cold-start eviction sequence and cooldown per launch configuration.
+    cold_oom_recoveries: Arc<parking_lot::Mutex<HashMap<String, (Instant, ColdOomRecoveryStage)>>>,
     /// Model:profile keys that failed to spawn due to InsufficientResources
     /// and need eviction of existing instances to proceed. Used by the drain
     /// scheduler to decide when to drain an incumbent model.
@@ -249,6 +249,23 @@ pub struct NodeState {
     pub upstreams: Arc<crate::upstream::Upstreams>,
     #[cfg(test)]
     test_hooks: Arc<guardrail_tests::TestHooks>,
+}
+
+/// Recovery state for a cold-start OOM sequence on one launch configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdOomRecoveryStage {
+    /// Stage 1 evicted idle instances; the next OOM failure may escalate to stage 2.
+    Stage1Done,
+    /// Recovery is in progress or stage 2 already ran; suppress further evictions until cooldown expires.
+    Exhausted,
+}
+
+/// Next action returned by [`NodeState::claim_cold_oom_recovery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColdOomAction {
+    RunStage1,
+    RunStage2,
+    Cooldown,
 }
 
 use crate::security;
@@ -1527,15 +1544,44 @@ impl NodeState {
     }
 
     /// Admit at most one eviction sequence per hash per minute, even when
-    /// separate requests see different failed instances of the same profile.
-    fn claim_cold_oom_recovery(&self, hash: &str) -> bool {
+    /// separate requests handle different stages or instances of the same profile.
+    fn claim_cold_oom_recovery(&self, hash: &str) -> ColdOomAction {
         let mut recent = self.cold_oom_recoveries.lock();
-        recent.retain(|_, at| at.elapsed() < Duration::from_secs(60));
-        if recent.len() >= 128 || recent.contains_key(hash) {
-            return false;
+        recent.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(60));
+        match recent.get_mut(hash) {
+            None => {
+                if recent.len() >= 128 {
+                    return ColdOomAction::Cooldown;
+                }
+                recent.insert(
+                    hash.to_owned(),
+                    (Instant::now(), ColdOomRecoveryStage::Exhausted),
+                );
+                ColdOomAction::RunStage1
+            }
+            Some((_, stage @ ColdOomRecoveryStage::Stage1Done)) => {
+                *stage = ColdOomRecoveryStage::Exhausted;
+                ColdOomAction::RunStage2
+            }
+            Some((_, ColdOomRecoveryStage::Exhausted)) => ColdOomAction::Cooldown,
         }
-        recent.insert(hash.to_owned(), Instant::now());
-        true
+    }
+
+    /// Allow one subsequent cold-start OOM for this hash to escalate to stage 2.
+    fn mark_cold_oom_stage1_done(&self, hash: &str) {
+        let mut recent = self.cold_oom_recoveries.lock();
+        if let Some((_, stage)) = recent.get_mut(hash) {
+            *stage = ColdOomRecoveryStage::Stage1Done;
+        }
+    }
+
+    /// Close any pending stage-2 escalation once the profile becomes ready,
+    /// keeping the cooldown active for the remainder of the window.
+    fn finish_cold_oom_recovery(&self, hash: &str) {
+        let mut recent = self.cold_oom_recoveries.lock();
+        if let Some((_, stage @ ColdOomRecoveryStage::Stage1Done)) = recent.get_mut(hash) {
+            *stage = ColdOomRecoveryStage::Exhausted;
+        }
     }
 
     /// Evict all idle instances (cold-start OOM stage 1).
@@ -1755,9 +1801,6 @@ impl NodeState {
                 .map(|timeout| tokio::time::Instant::now() + timeout)
         });
 
-        // Only the request that evicted idle instances may escalate on a
-        // second OOM, and only for the same launch arguments.
-        let mut evicted_idle_for = None;
         let mut consecutive_spawn_failures = 0u32;
 
         // Token for this request - None = fresh request, Some = notified waiter with priority.
@@ -2029,6 +2072,7 @@ impl NodeState {
                         r = inst.read().await;
                     }
                     if r.is_ready() {
+                        self.finish_cold_oom_recovery(&r.args_hash);
                         return Ok(slot_guard.detach());
                     }
                     // Only one waiter handles a failed load. The others retry
@@ -2045,9 +2089,8 @@ impl NodeState {
                     }
 
                     if let Some(hash) = cold_oom {
-                        let escalate = evicted_idle_for.take().as_ref() == Some(&hash);
-                        if escalate || self.claim_cold_oom_recovery(&hash) {
-                            if !escalate {
+                        match self.claim_cold_oom_recovery(&hash) {
+                            ColdOomAction::RunStage1 => {
                                 let evicted = self.evict_all_idle_instances().await;
                                 if evicted > 0 {
                                     info!(
@@ -2057,18 +2100,29 @@ impl NodeState {
                                         evicted,
                                         "Retrying after evicting idle instances"
                                     );
-                                    evicted_idle_for = Some(hash);
+                                    self.mark_cold_oom_stage1_done(&hash);
                                     continue;
                                 }
+                                info!(
+                                    event = "cold_oom_retry",
+                                    stage = 2,
+                                    model = %model_name,
+                                    "Escalating to graceful eviction of all instances"
+                                );
+                                self.evict_all_instances_gracefully().await;
+                                continue;
                             }
-                            info!(
-                                event = "cold_oom_retry",
-                                stage = 2,
-                                model = %model_name,
-                                "Escalating to graceful eviction of all instances"
-                            );
-                            self.evict_all_instances_gracefully().await;
-                            continue;
+                            ColdOomAction::RunStage2 => {
+                                info!(
+                                    event = "cold_oom_retry",
+                                    stage = 2,
+                                    model = %model_name,
+                                    "Escalating to graceful eviction of all instances"
+                                );
+                                self.evict_all_instances_gracefully().await;
+                                continue;
+                            }
+                            ColdOomAction::Cooldown => {}
                         }
                     }
 

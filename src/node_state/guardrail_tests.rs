@@ -798,6 +798,44 @@ async fn cold_start_eviction_requires_oom_and_respects_cooldown() {
 }
 
 #[tokio::test]
+async fn cold_oom_stage2_escalation_survives_request_handoff() {
+    let state = test_state(test_config()).await;
+    let hash = "shared-cold-oom-hash";
+
+    // First claimant starts stage 1; while stage 1 is running, concurrent
+    // claimants stay in cooldown instead of jumping ahead to stage 2.
+    assert_eq!(
+        state.claim_cold_oom_recovery(hash),
+        ColdOomAction::RunStage1
+    );
+    assert_eq!(state.claim_cold_oom_recovery(hash), ColdOomAction::Cooldown);
+
+    // Once stage 1 finishes evicting idle instances, a different waiter
+    // claiming the retry's failure must still escalate to stage 2.
+    state.mark_cold_oom_stage1_done(hash);
+    assert_eq!(
+        state.claim_cold_oom_recovery(hash),
+        ColdOomAction::RunStage2
+    );
+
+    // Further failures within the cooldown window do not evict again.
+    assert_eq!(state.claim_cold_oom_recovery(hash), ColdOomAction::Cooldown);
+
+    // Reaching readiness closes pending stage-2 escalation while keeping cooldown.
+    let ready_hash = "shared-cold-oom-ready";
+    assert_eq!(
+        state.claim_cold_oom_recovery(ready_hash),
+        ColdOomAction::RunStage1
+    );
+    state.mark_cold_oom_stage1_done(ready_hash);
+    state.finish_cold_oom_recovery(ready_hash);
+    assert_eq!(
+        state.claim_cold_oom_recovery(ready_hash),
+        ColdOomAction::Cooldown
+    );
+}
+
+#[tokio::test]
 async fn cancelled_capacity_stop_wakes_only_after_all_mapped_victims_release() {
     use tokio::io::AsyncReadExt;
     let state = retirement_state().await;
