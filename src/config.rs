@@ -1,4 +1,5 @@
 use anyhow::Context;
+use axum::http::HeaderName;
 use serde::de;
 use serde::{Deserialize, Deserializer};
 use std::fs;
@@ -21,6 +22,10 @@ where
     })
 }
 
+// No `deny_unknown_fields` here, unlike every other config struct: `load_config`
+// turns each `LLAMESH_*` environment variable into a top-level key, including
+// ones that are not settings (such as `LLAMESH_REMOTE_HOST`, read by the log
+// scripts), and those must not stop the node from starting.
 #[derive(Debug, Deserialize, Clone)]
 pub struct NodeConfig {
     pub node_id: String,
@@ -84,6 +89,7 @@ pub struct NodeConfig {
 
 /// Configuration for the wedged-instance watchdog (see `wedge_detector`).
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct WedgeDetectorConfig {
     /// Whether the watchdog runs. Off by default: it kills instances, and the
     /// per-process GPU-utilization signal it relies on is hardware-dependent, so
@@ -145,6 +151,7 @@ fn default_upstream_read_timeout_ms() -> u64 {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct SecretsConfig {
     pub auth: Option<AuthConfig>,
     pub server_tls: Option<ServerTlsConfig>,
@@ -400,9 +407,11 @@ impl NodeConfig {
         // enabled auth block with an empty `allowed_keys` rejects *every* request
         // as Unauthorized — the proxy comes up healthy but serves nothing, with
         // no signal beyond 401s (easy to hit when the keys live in a secrets file
-        // that was not merged). An empty `required_header` likewise leaves clients
-        // no header to send the key in. Both deserialize cleanly, so catch them
-        // at startup. Skipped when auth is absent or disabled.
+        // that was not merged). An empty key would admit a request whose key
+        // header is empty, and a padded key can never match, because HTTP strips
+        // the whitespace around a header value. An invalid `required_header`
+        // likewise names a header no client can send. All deserialize cleanly, so
+        // catch them at startup. Skipped when auth is absent or disabled.
         if let Some(auth) = &self.auth {
             if auth.enabled {
                 if auth.allowed_keys.is_empty() {
@@ -412,10 +421,22 @@ impl NodeConfig {
                          auth.enabled: false."
                     ));
                 }
-                if auth.required_header.trim().is_empty() {
+                // The message must not contain the key.
+                if auth
+                    .allowed_keys
+                    .iter()
+                    .any(|key| key.is_empty() || key.trim() != key)
+                {
                     return Err(anyhow::anyhow!(
-                        "auth.enabled is true but auth.required_header is empty; set the header \
-                         name clients send the API key in (e.g. \"x-api-key\")."
+                        "auth.allowed_keys contains a key that is empty or has leading or \
+                         trailing whitespace. Remove the empty key or the whitespace."
+                    ));
+                }
+                if HeaderName::from_bytes(auth.required_header.as_bytes()).is_err() {
+                    return Err(anyhow::anyhow!(
+                        "auth.enabled is true but auth.required_header is not a valid HTTP \
+                         header name; set the header name clients send the API key in \
+                         (e.g. \"x-api-key\")."
                     ));
                 }
             }
@@ -433,6 +454,7 @@ fn default_metrics_path() -> String {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -472,6 +494,7 @@ fn default_compression() -> bool {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ModelDefaults {
     pub max_concurrent_requests_per_instance: usize,
     /// Maximum queue size per model. 0 = no queue-length limit (the queue-wait
@@ -507,18 +530,21 @@ fn default_min_eviction_tenure_secs() -> u64 {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct LlamaCppPorts {
     pub ports: Option<Vec<u16>>,
     pub ranges: Option<Vec<PortRange>>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct PortRange {
     pub start: u16,
     pub end: u16,
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct LlamaCppConfig {
     pub repo_url: String,
     #[serde(default = "default_repo_path")]
@@ -565,6 +591,7 @@ fn default_build_args() -> Vec<String> {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub enabled: bool,
     /// Explicit peer addresses for WAN/cross-subnet. Additive with mDNS discovery.
@@ -599,6 +626,7 @@ fn default_max_concurrent_gossip() -> usize {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct DiscoveryConfig {
     /// Enable mDNS auto-discovery for LAN peers. Default: true
     #[serde(default = "default_true")]
@@ -626,6 +654,7 @@ fn default_mdns_service_name() -> String {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterNoiseConfig {
     /// Enable Noise Protocol encryption. Default: true
     #[serde(default = "default_true")]
@@ -715,6 +744,7 @@ impl ClusterNoiseConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     pub request_body_limit_bytes: usize,
     pub idle_timeout_seconds: u64,
@@ -729,6 +759,7 @@ pub struct HttpConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     pub enabled: bool,
     pub required_header: String,
@@ -758,6 +789,7 @@ impl AuthConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ServerTlsConfig {
     pub enabled: bool,
     pub cert_path: String,
@@ -765,6 +797,7 @@ pub struct ServerTlsConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ClusterTlsConfig {
     pub enabled: bool,
     pub ca_cert_path: String,
@@ -773,6 +806,7 @@ pub struct ClusterTlsConfig {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Cookbook {
     pub models: Vec<Model>,
 }
@@ -860,6 +894,7 @@ impl Cookbook {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Model {
     pub name: String,
     pub description: Option<String>,
@@ -885,6 +920,7 @@ fn default_protocol_detect_timeout_ms() -> u64 {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Profile {
     pub id: String,
     pub description: Option<String>,
@@ -1399,6 +1435,22 @@ mod tests {
             .unwrap();
         assert!(auth.enabled);
         assert_eq!(auth.allowed_keys, ["test-key"]);
+    }
+
+    #[test]
+    fn startup_secrets_rejects_unknown_fields() {
+        // Every section is optional, so a misspelt `auth` would otherwise load
+        // as no auth and leave the node open.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.yaml");
+        for (from, to) in [("auth:", "auht:"), ("enabled:", "enabld:")] {
+            fs::write(&path, VALID_SECRETS.replace(from, to)).unwrap();
+
+            let error = format!("{:#}", load_startup_secrets(None, &path).unwrap_err());
+            assert!(error.contains("unknown field"), "{error}");
+            assert!(error.contains(to.trim_end_matches(':')), "{error}");
+            assert!(!error.contains("test-key"), "{error}");
+        }
     }
 
     #[cfg(unix)]
@@ -1930,14 +1982,32 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_enabled_auth_with_empty_required_header() {
-        let mut config = config_with_ports(None);
-        config.auth = Some(AuthConfig {
-            enabled: true,
-            required_header: "   ".into(),
-            allowed_keys: vec!["k".into()],
-        });
-        assert!(config.validate().is_err());
+    fn validate_rejects_enabled_auth_with_invalid_required_header() {
+        for header in ["", "   ", "x api key", " x-api-key", "x-api-key:"] {
+            let mut config = config_with_ports(None);
+            config.auth = Some(AuthConfig {
+                enabled: true,
+                required_header: header.into(),
+                allowed_keys: vec!["k".into()],
+            });
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("auth.required_header"), "{error}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_enabled_auth_with_empty_or_padded_key() {
+        for key in ["", "   ", " secret ", "secret\n", "\tsecret"] {
+            let mut config = config_with_ports(None);
+            config.auth = Some(AuthConfig {
+                enabled: true,
+                required_header: "x-api-key".into(),
+                allowed_keys: vec!["valid".into(), key.into()],
+            });
+            let error = format!("{:?}", config.validate().unwrap_err());
+            assert!(error.contains("auth.allowed_keys"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
     }
 
     #[test]
@@ -2516,6 +2586,95 @@ models:
             .validate()
             .expect("cookbook.example.yaml passes validation");
         assert!(!cookbook.models.is_empty());
+    }
+
+    #[test]
+    fn cookbook_rejects_unknown_fields() {
+        let valid =
+            "models:\n  - name: m\n    profiles:\n      - id: p\n        model_path: /m.gguf\n";
+        serde_yaml::from_str::<Cookbook>(valid).unwrap();
+
+        for typo in [
+            "modles: []\n",
+            "    enabld: false\n",
+            "        max_instnces: 1\n",
+        ] {
+            let error = serde_yaml::from_str::<Cookbook>(&format!("{valid}{typo}"))
+                .unwrap_err()
+                .to_string();
+            let field = typo.trim().split(':').next().unwrap();
+            assert!(
+                error.contains(&format!("unknown field `{field}`")),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_config_sections_reject_unknown_fields() {
+        let example = std::fs::read_to_string("config.example.yaml").unwrap();
+        let example: serde_yaml::Value = serde_yaml::from_str(&example).unwrap();
+        let tls = "{enabled: false, cert_path: c, key_path: k}";
+        let cluster_tls =
+            "{enabled: false, ca_cert_path: a, client_cert_path: c, client_key_path: k}";
+        let auth = "{enabled: true, required_header: x-api-key, allowed_keys: [k]}";
+        // Sections the example may leave commented out are given in full.
+        for (path, section) in [
+            (&["model_defaults"][..], None),
+            (&["llama_cpp_ports"], None),
+            (&["llama_cpp"], None),
+            (&["cluster"], None),
+            (&["cluster", "discovery"], Some("{}")),
+            (&["cluster", "noise"], Some("{}")),
+            (&["cluster", "circuit_breaker"], Some("{}")),
+            (&["http"], None),
+            (&["wedge_detector"], Some("{}")),
+            (&["logging"], Some("{}")),
+            (&["auth"], Some(auth)),
+            (&["server_tls"], Some(tls)),
+            (&["cluster_tls"], Some(cluster_tls)),
+        ] {
+            let mut config = example.clone();
+            let mut target = &mut config;
+            for key in path {
+                target = &mut target[*key];
+            }
+            if let Some(section) = section {
+                *target = serde_yaml::from_str(section).unwrap();
+            }
+            target["enabld"] = true.into();
+            let error = serde_yaml::from_value::<NodeConfig>(config)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("unknown field `enabld`"),
+                "{path:?}: {error}"
+            );
+        }
+
+        serde_yaml::from_str::<PortRange>("{start: 1, end: 2, stop: 3}").unwrap_err();
+    }
+
+    #[test]
+    fn load_config_accepts_environment_variables_that_are_not_settings() {
+        // Reruns itself in a child process, so that the variable does not reach
+        // tests running in parallel.
+        const VARIABLE: &str = "LLAMESH_REMOTE_HOST";
+        if std::env::var_os(VARIABLE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::load_config_accepts_environment_variables_that_are_not_settings",
+                ])
+                .env(VARIABLE, "user@node.example")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{stdout}");
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        load_config(Path::new("config.example.yaml")).unwrap();
     }
 
     #[test]

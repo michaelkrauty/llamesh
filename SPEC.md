@@ -115,6 +115,8 @@ Configuration is split into three main pieces:
 2. **Cookbook**: Model/profile definitions and expected resource usage.
 3. **Secrets / security config**: TLS and auth (typically another file or env vars).
 
+An unknown setting in the cookbook, the secrets file, or any section of the node config is an error. Only an unknown top-level setting in the node config is ignored, because each `LLAMESH_*` environment variable is read as one.
+
 ### 1. Node Config (YAML)
 
 Example `config.yaml`:
@@ -1563,7 +1565,7 @@ A successful query with no matching entries exits zero. Fetch or JSON parsing fa
 
 ### Client Authentication
 
-* Optional API key via header (e.g. `x-api-key`).
+* Optional API key via header (e.g. `x-api-key`). With auth enabled, the node does not start if `auth.required_header` is not a valid header name, or if `auth.allowed_keys` is empty or contains a key that is empty or has leading or trailing whitespace.
 * If auth enabled and header missing/invalid -> 401.
 
 ### Inter-Node Authentication

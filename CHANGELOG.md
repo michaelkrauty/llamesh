@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.2] - 2026-12-22
+
+### Fixed
+
+- Reject unknown fields in `secrets.yaml`, `cookbook.yaml`, and every nested section of `config.yaml`. Previously, a misspelled section name such as `auht` in `secrets.yaml` was silently ignored and left authentication or TLS disabled, and misspelled cookbook profile options quietly fell back to defaults. Top-level `NodeConfig` continues to ignore unknown keys so `LLAMESH_*` environment variables used by external tooling do not prevent startup.
+- Reject empty or whitespace-padded entries in `auth.allowed_keys` and invalid HTTP header names in `auth.required_header` when `auth.enabled` is true. Previously, an empty key entry authenticated any request carrying an empty key header, while padded keys and invalid header names failed closed silently.
+
 ## [1.24.1] - 2026-12-22
 
 ### Fixed
