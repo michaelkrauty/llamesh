@@ -254,6 +254,11 @@ fn spawn_force_exit_listener(
                 exit_code,
                 "Second signal received, force-killing instances and exiting"
             );
+            // Publish forced exit before sending SIGKILL so normal shutdown in
+            // main() cannot win the race and return exit code 0 after children die.
+            state
+                .forced_exit_code
+                .store(exit_code, std::sync::atomic::Ordering::Release);
             let _ = tokio::time::timeout(Duration::from_secs(2), state.force_kill_all_instances())
                 .await;
             std::process::exit(exit_code);

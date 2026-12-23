@@ -75,6 +75,7 @@ pub enum NodeError {
     Other(#[from] anyhow::Error),
 }
 
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Transferred from a detached retirement task to its caller. Keeping this in
@@ -199,6 +200,8 @@ pub struct NodeState {
     /// construction too, so the file is only ever replaced by a newer state.
     metrics_persist_lock: Arc<tokio::sync::Mutex<()>>,
     pub shutdown_notify: Arc<Notify>,
+    /// Non-zero exit code recorded when a second shutdown signal triggers forced exit.
+    pub forced_exit_code: Arc<AtomicI32>,
     /// Index for O(1) model lookups
     model_index: Arc<ModelIndex>,
     /// Memory sampler for VRAM and system memory measurement.
@@ -689,6 +692,7 @@ impl NodeState {
             rebuild_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
             shutdown_notify: Arc::new(Notify::new()),
+            forced_exit_code: Arc::new(AtomicI32::new(0)),
             model_index,
             memory_sampler: Arc::new(MemorySampler::new()),
             discovery,

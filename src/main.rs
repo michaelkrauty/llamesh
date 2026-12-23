@@ -551,6 +551,18 @@ async fn main() -> anyhow::Result<()> {
         tokio::task::spawn_blocking(move || discovery.shutdown()).await?;
     }
 
+    let forced_exit = shutdown_state
+        .forced_exit_code
+        .load(std::sync::atomic::Ordering::Acquire);
+    if forced_exit != 0 {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            shutdown_state.force_kill_all_instances(),
+        )
+        .await;
+        std::process::exit(forced_exit);
+    }
+
     Ok(())
 }
 
