@@ -1216,3 +1216,58 @@ async fn retry_pre_exec_resamples_external_vram_with_the_existing_lease() {
     );
     wait_for_empty_reservations(&state).await;
 }
+
+#[tokio::test]
+async fn retire_instances_releases_port_only_after_process_stops() {
+    use tokio::io::AsyncReadExt;
+
+    let state = retirement_state().await;
+    let port = 24_239;
+    let reserved = state.reserve_specific_port(port).await.unwrap().handoff();
+    let (victim, mut stdout, pid) = mapped_victim(&state, "pinned", 500, true).await;
+    victim.write().await.port = reserved;
+
+    let mut instances = state.instances.clone().write_owned().await;
+    let victims: Vec<_> = instances.drain().map(|(_, inst)| (inst, "idle")).collect();
+    let completion = state.retire_instances(instances, victims, false);
+
+    // Wait until the victim has received SIGTERM inside stop_and_cleanup_instance
+    // while remaining alive in its trap handler.
+    let mut term = [0; 4];
+    timeout(Duration::from_secs(2), stdout.read_exact(&mut term))
+        .await
+        .expect("victim must reach graceful stop")
+        .unwrap();
+    assert_eq!(&term, b"term");
+    assert!(state.instances.read().await.is_empty());
+
+    // While the dying process is still alive, its port must stay reserved.
+    assert!(
+        state.port_pool.is_reserved(reserved).await,
+        "port must remain reserved until the retiring process exits"
+    );
+    assert!(matches!(
+        state.reserve_specific_port(reserved).await,
+        Err(NodeError::PortInUse(p)) if p == reserved
+    ));
+
+    // Once the child exits and retirement completes, the port is released.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    timeout(Duration::from_secs(2), completion)
+        .await
+        .expect("retirement must finish after process exit")
+        .unwrap();
+    assert!(
+        !state.port_pool.is_reserved(reserved).await,
+        "port must be released after the retiring process exits"
+    );
+    let lease = state
+        .reserve_specific_port(reserved)
+        .await
+        .expect("released port must be re-reservable");
+    lease.release().await;
+}

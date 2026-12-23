@@ -591,12 +591,8 @@ impl Drop for SlotReleaseGuard {
             }
             let (model, profile, became_idle) = {
                 let mut i = inst.write().await;
-                i.in_flight_requests = i.in_flight_requests.saturating_sub(1);
-                (
-                    i.model_name.clone(),
-                    i.profile_id.clone(),
-                    i.in_flight_requests == 0,
-                )
+                let became_idle = i.release_request_slot();
+                (i.model_name.clone(), i.profile_id.clone(), became_idle)
             };
             if became_idle {
                 state.maybe_cancel_drains().await;
@@ -1351,17 +1347,19 @@ impl NodeState {
         tokio::spawn(async move {
             #[cfg(test)]
             guardrail_tests::pause_at(&state.test_hooks.before_retire).await;
-            // Preserve port-release ordering: no admission can race removal.
-            for (inst_lock, _) in &victims {
-                state.release_port(inst_lock.read().await.port).await;
-            }
             drop(instances);
             for (inst_lock, reason) in victims {
-                let inst = inst_lock.read().await;
-                state.stop_and_cleanup_instance(&inst, reason).await;
-                if let Some(memory) = &inst.memory_reservation {
-                    memory.wait_released().await;
-                }
+                let port = {
+                    let inst = inst_lock.read().await;
+                    state.stop_and_cleanup_instance(&inst, reason).await;
+                    if let Some(memory) = &inst.memory_reservation {
+                        memory.wait_released().await;
+                    }
+                    inst.port
+                };
+                // Release the port only after the process has exited so a
+                // concurrent spawn cannot bind or probe the dying process.
+                state.release_port(port).await;
             }
             // On cancellation the failed send drops the wake here, after actual
             // release. Otherwise the caller decides when freed capacity is public.
@@ -2869,9 +2867,11 @@ impl NodeState {
                             profile.effective_max_instances(&self.config.model_defaults);
                         if current_profile_count >= max_profile {
                             drop(instances_map);
+                            {
+                                let inst = inst_arc.read().await;
+                                let _ = inst.stop().await;
+                            }
                             port_lease.release().await;
-                            let inst = inst_arc.read().await;
-                            let _ = inst.stop().await;
                             warn!(
                                 event = "spawn_profile_race_detected",
                                 model = %model_name,
@@ -2888,10 +2888,12 @@ impl NodeState {
                         if current_count >= max_node {
                             // Race detected: another spawn filled capacity while we were spawning
                             drop(instances_map);
-                            port_lease.release().await;
                             // Kill the process we just spawned
-                            let inst = inst_arc.read().await;
-                            let _ = inst.stop().await;
+                            {
+                                let inst = inst_arc.read().await;
+                                let _ = inst.stop().await;
+                            }
+                            port_lease.release().await;
                             warn!(
                                 event = "spawn_race_detected",
                                 model = %model_name,
@@ -3989,7 +3991,11 @@ impl NodeState {
 
     async fn check_idle_instances(&self) -> Result<()> {
         enum EvictionReason {
-            Idle,
+            /// Idle past `idle_timeout_seconds`; carries the `last_activity`
+            /// observed in pass 1 so pass 2 backs off if fresh work ran.
+            Idle(Instant),
+            /// Profile removed from or changed in the current cookbook.
+            Orphaned,
             Crashed,
             /// Instance was draining (e.g., after binary swap) and has no in-flight requests.
             Drained,
@@ -4023,25 +4029,29 @@ impl NodeState {
                 // profile. The normal reconcile path in `reload_cookbook` also
                 // marks these as `draining`; this branch catches any race or
                 // instances spawned by paths that bypass reload reconciliation.
-                let should_evict_now = match self
+                let reason = match self
                     .resolve_model(&format!("{}:{}", inst.model_name, inst.profile_id))
                     .await
                 {
-                    None => true,
+                    None => Some(EvictionReason::Orphaned),
                     Some((_, profile)) => {
                         use crate::node_state::model_index::build_pre_args;
                         let (pre_args, _, _) = build_pre_args(&profile);
                         let new_hash = compute_args_hash(&pre_args);
                         if new_hash != inst.args_hash {
-                            true
+                            Some(EvictionReason::Orphaned)
+                        } else if inst.is_ready()
+                            && inst.last_activity.elapsed().as_secs() > profile.idle_timeout_seconds
+                        {
+                            Some(EvictionReason::Idle(inst.last_activity))
                         } else {
-                            inst.last_activity.elapsed().as_secs() > profile.idle_timeout_seconds
+                            None
                         }
                     }
                 };
 
-                if should_evict_now {
-                    to_evict.push((id.clone(), inst_lock.clone(), EvictionReason::Idle));
+                if let Some(reason) = reason {
+                    to_evict.push((id.clone(), inst_lock.clone(), reason));
                 }
             }
         }
@@ -4063,7 +4073,12 @@ impl NodeState {
                 let inst = current_lock.read().await;
                 let still_eligible = match reason {
                     EvictionReason::Crashed => true,
-                    EvictionReason::Idle => inst.in_flight_requests == 0,
+                    EvictionReason::Idle(sampled_last_activity) => {
+                        inst.in_flight_requests == 0
+                            && inst.is_ready()
+                            && inst.last_activity == sampled_last_activity
+                    }
+                    EvictionReason::Orphaned => inst.in_flight_requests == 0,
                     EvictionReason::Drained => {
                         inst.draining.load(std::sync::atomic::Ordering::Relaxed)
                             && inst.in_flight_requests == 0
@@ -4086,7 +4101,7 @@ impl NodeState {
                 .into_iter()
                 .filter_map(|(id, _, reason)| {
                     let reason = match reason {
-                        EvictionReason::Idle => "idle",
+                        EvictionReason::Idle(_) | EvictionReason::Orphaned => "idle",
                         EvictionReason::Crashed => "error",
                         EvictionReason::Drained => "drained",
                     };
@@ -4268,7 +4283,7 @@ impl NodeState {
     /// Stop one wedged instance, mirroring the confirmed-victim teardown in
     /// `check_idle_instances`: re-verify under the write lock (it may have
     /// recovered or respawned since the sample), remove it from the map,
-    /// release its port, then stop the process and wake any queued waiters.
+    /// stop the process, release its port, and wake any queued waiters.
     async fn kill_wedged_instance(
         &self,
         id: &str,
@@ -4329,8 +4344,12 @@ impl NodeState {
         drop(instances_map);
 
         for (_, inst_lock) in instances {
-            let inst = inst_lock.read().await;
-            self.stop_and_cleanup_instance(&inst, "manual").await;
+            let port = {
+                let inst = inst_lock.read().await;
+                self.stop_and_cleanup_instance(&inst, "manual").await;
+                inst.port
+            };
+            self.release_port(port).await;
         }
         info!("All instances shut down.");
     }
@@ -6959,6 +6978,137 @@ models:
             counter.load(Ordering::Relaxed),
             0,
             "Repeated release() calls must not underflow"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_idle_instances_skips_loading_and_respects_activity_refresh() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let config = minimal_node_config();
+        let mut profile = sample_profile();
+        profile.idle_timeout_seconds = 10;
+        let (pre_args, _, _) = build_pre_args(&profile);
+        let args_hash = compute_args_hash(&pre_args);
+
+        let cookbook = Cookbook {
+            models: vec![crate::config::Model {
+                name: "slow-model".into(),
+                description: None,
+                enabled: true,
+                profiles: vec![profile],
+            }],
+        };
+        let build_manager = BuildManager::new(config.llama_cpp.clone());
+        let state = NodeState::new(config, cookbook, build_manager)
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let reserved_port = state.reserve_specific_port(port).await.unwrap().handoff();
+
+        let mut inst = Instance::new(
+            "slow-inst".into(),
+            "slow-model".into(),
+            "default".into(),
+            "127.0.0.1".into(),
+            reserved_port,
+            args_hash,
+            false,
+        );
+        // Simulate a prewarm that has been loading longer than idle_timeout_seconds.
+        inst.last_activity = Instant::now() - Duration::from_secs(60);
+        inst.in_flight_requests = 0;
+        *inst.child.lock() = Some(
+            tokio::process::Command::new("sleep")
+                .arg("30")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sleeper"),
+        );
+        let inst_arc = Arc::new(RwLock::new(inst));
+        state
+            .instances
+            .write()
+            .await
+            .insert("slow-inst".into(), inst_arc.clone());
+
+        // 1. While still Starting, the instance must not be idle-evicted.
+        state.check_idle_instances().await.unwrap();
+        assert!(
+            state.instances.read().await.contains_key("slow-inst"),
+            "loading instance must not be idle-evicted before becoming ready"
+        );
+
+        // 2. Becoming Ready refreshes last_activity, so an immediate sweep does not evict it.
+        Instance::wait_for_ready(&inst_arc, 5, None, &state.http_client)
+            .await
+            .unwrap();
+        let _ = server.await;
+        assert!(inst_arc.read().await.is_ready());
+        state.check_idle_instances().await.unwrap();
+        assert!(
+            state.instances.read().await.contains_key("slow-inst"),
+            "freshly ready instance must get a full idle timeout window"
+        );
+
+        // 3. After a long in-flight request completes, last_activity refreshes so the
+        //    instance is not evicted immediately upon becoming idle.
+        {
+            let mut guard = inst_arc.write().await;
+            guard.in_flight_requests = 1;
+            guard.last_activity = Instant::now() - Duration::from_secs(60);
+            assert!(guard.release_request_slot());
+        }
+        state.check_idle_instances().await.unwrap();
+        assert!(
+            state.instances.read().await.contains_key("slow-inst"),
+            "instance that just finished a long request must not be immediately evicted"
+        );
+
+        // 4. Dropping a SlotReleaseGuard after a long wait also refreshes last_activity.
+        {
+            let mut guard = inst_arc.write().await;
+            guard.in_flight_requests = 1;
+            guard.last_activity = Instant::now() - Duration::from_secs(60);
+        }
+        drop(SlotReleaseGuard::new(
+            Arc::new(state.clone()),
+            inst_arc.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while inst_arc.read().await.in_flight_requests != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SlotReleaseGuard drop should release in-flight slot");
+        state.check_idle_instances().await.unwrap();
+        assert!(
+            state.instances.read().await.contains_key("slow-inst"),
+            "instance released via SlotReleaseGuard must refresh last_activity"
+        );
+
+        // 5. Once genuinely idle past idle_timeout_seconds while Ready, it is evicted.
+        inst_arc.write().await.last_activity = Instant::now() - Duration::from_secs(60);
+        state.check_idle_instances().await.unwrap();
+        assert!(
+            !state.instances.read().await.contains_key("slow-inst"),
+            "ready instance idle past idle_timeout_seconds must be evicted"
+        );
+        assert!(
+            !state.port_pool.is_reserved(reserved_port).await,
+            "eviction must release the instance's port"
         );
     }
 }
