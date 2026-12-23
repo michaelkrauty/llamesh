@@ -30,7 +30,9 @@ llamesh's threat model and security posture are described in detail in
   authenticating proxy if you leave auth off.
 - **Inter-node traffic** is encrypted with the Noise Protocol by default
   (Trust-On-First-Use key exchange; key files are created with mode 600),
-  and mTLS is available as an alternative.
+  and mTLS is available as an alternative. Disabling both leaves the HTTP
+  `/cluster/gossip` endpoint unauthenticated, even when `auth.enabled` is true:
+  keep Noise enabled or configure cluster mTLS.
 - **TLS** for client traffic is optional and configured per node.
 - llamesh spawns and supervises `llama-server` processes and builds
   llama.cpp from source when `llama_cpp.enabled` is set; the build pipeline

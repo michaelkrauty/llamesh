@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.10] - 2026-12-22
+
+### Changed
+
+- Bind the `README.md` quickstart, `config.example.yaml`, and `SPEC.md` sample configurations to `127.0.0.1` by default, comment out the sample `auth` block instead of shipping active placeholder keys, and note that non-loopback bindings should enable authentication and transport protection.
+- Document in `config.example.yaml`, `SPEC.md`, and `SECURITY.md` that disabling both Noise and cluster mTLS leaves HTTP `/cluster/gossip` unauthenticated even when API authentication is enabled, and clarify that mTLS node-ID enforcement applies to inbound HTTP gossip.
+- Correct `SPEC.md` inaccuracies covering `secrets.yaml` precedence over `LLAMESH_*` environment overrides, internal-only `peer_forward_failed` errors, default-off application hang timeouts vs transport safeguards, embeddings and rerank example model profiles, the shared cluster token prerequisite for mDNS discovery, and `--help`-only build verification.
+
 ## [1.24.9] - 2026-12-22
 
 ### Fixed

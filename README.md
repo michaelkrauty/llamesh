@@ -37,7 +37,7 @@ Create a minimal `config.yaml`:
 
 ```yaml
 node_id: "my-node"
-listen_addr: "0.0.0.0:8080"
+listen_addr: "127.0.0.1:8080"
 max_vram_mb: 24000
 max_sysmem_mb: 64000
 default_model: "my-model"  # used when a request omits `model`
@@ -65,6 +65,8 @@ http:
 ```
 
 Every field shown is required except `llama_cpp.build_args` and `llama_cpp.enabled`. See [config.example.yaml](config.example.yaml) for the rest, with their defaults.
+
+This configuration listens on the local machine only. Authentication is off by default, and anyone who can reach the listener can use the API and the admin endpoints. Before binding to another address, such as `0.0.0.0:8080`, enable `auth` with your own random keys, and use TLS (`server_tls` or a reverse proxy) on networks you do not trust.
 
 When NVIDIA NVML is available, llamesh counts device-wide VRAM usage against
 `max_vram_mb`, including GPU memory used by processes it does not manage.
@@ -117,7 +119,7 @@ for chunk in response:
 
 ## Multi-Node Mesh
 
-Enable clustering to spread load across machines. Nodes discover each other and route requests to wherever capacity is available.
+Enable clustering to spread load across machines. Nodes discover each other and route requests to wherever capacity is available. Each node's `listen_addr` must be an address the other nodes can reach, not the loopback address from the quick start; see the note there about protecting it.
 
 **LAN discovery** — enable clustering to discover peers automatically via mDNS:
 
