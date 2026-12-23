@@ -894,6 +894,20 @@ impl NodeState {
         self.model_index.resolve(model_name).await
     }
 
+    /// Seconds without direct gossip before a peer is considered stale.
+    pub fn peer_timeout_secs(&self) -> u64 {
+        self.config
+            .cluster
+            .gossip_interval_seconds
+            .saturating_mul(3)
+            .max(15)
+    }
+
+    /// Seconds without gossip before a dead peer is pruned from the peer map.
+    pub fn peer_prune_secs(&self) -> u64 {
+        self.peer_timeout_secs().saturating_mul(10).max(300)
+    }
+
     /// Check whether any non-stale peer (regardless of readiness or circuit
     /// breaker state) advertises support for a model. The
     /// patient-mesh forwarder uses this to distinguish "no peer advertises
@@ -908,14 +922,10 @@ impl NodeState {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let timeout = self
-            .config
-            .cluster
-            .gossip_interval_seconds
-            .saturating_mul(3)
-            .max(15);
+        let timeout = self.peer_timeout_secs();
         peers.values().any(|p| {
-            now.saturating_sub(p.last_seen) <= timeout
+            p.node_id != self.config.node_id
+                && now.saturating_sub(p.last_seen) <= timeout
                 && peer_supports_profile(p, base_model, profile_id)
         })
     }
@@ -929,12 +939,7 @@ impl NodeState {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let timeout = self
-            .config
-            .cluster
-            .gossip_interval_seconds
-            .saturating_mul(3)
-            .max(15);
+        let timeout = self.peer_timeout_secs();
         peers.values().any(|peer| {
             peer.node_id != self.config.node_id
                 && now.saturating_sub(peer.last_seen) <= timeout
@@ -958,12 +963,7 @@ impl NodeState {
             .unwrap_or_default()
             .as_secs();
 
-        let timeout = self
-            .config
-            .cluster
-            .gossip_interval_seconds
-            .saturating_mul(3)
-            .max(15);
+        let timeout = self.peer_timeout_secs();
 
         // Parse model:profile from request
         let parts: Vec<&str> = model_name.split(':').collect();
@@ -973,6 +973,10 @@ impl NodeState {
         let mut candidates: Vec<&PeerState> = Vec::new();
 
         for peer in peers.values() {
+            // Never route to self even if a self entry exists in peers
+            if peer.node_id == self.config.node_id {
+                continue;
+            }
             // Skip stale peers
             if now.saturating_sub(peer.last_seen) > timeout {
                 continue;
@@ -3468,14 +3472,12 @@ impl NodeState {
             .as_secs();
 
         // 3x gossip interval as timeout, minimum 15s
-        let timeout = self
-            .config
-            .cluster
-            .gossip_interval_seconds
-            .saturating_mul(3)
-            .max(15);
+        let timeout = self.peer_timeout_secs();
 
         for peer in peers.values() {
+            if peer.node_id == self.config.node_id {
+                continue;
+            }
             if now.saturating_sub(peer.last_seen) > timeout {
                 continue;
             }
@@ -7110,5 +7112,43 @@ models:
             !state.port_pool.is_reserved(reserved_port).await,
             "eviction must release the instance's port"
         );
+    }
+
+    #[tokio::test]
+    async fn peer_selectors_ignore_self_peer_entry() {
+        let mut config = minimal_node_config();
+        config.cluster.enabled = true;
+        config.cluster.noise.enabled = false;
+        config.cluster.discovery.mdns = false;
+        let build_manager = BuildManager::new(config.llama_cpp.clone());
+        let state = NodeState::new(config, Cookbook { models: vec![] }, build_manager)
+            .await
+            .unwrap();
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut self_peer = state.get_self_peer_state().await;
+        self_peer.last_seen = now;
+        self_peer.ready = true;
+        self_peer.supported_models = vec!["remote-only:default".into()];
+        self_peer.loaded_models = vec!["remote-only:default".into()];
+        state
+            .peers
+            .write()
+            .await
+            .insert(self_peer.node_id.clone(), self_peer);
+
+        assert!(!state.any_peer_advertises_model("remote-only:default").await);
+        assert!(!state.has_forwarding_target().await);
+        assert!(state
+            .find_peer_for_model("remote-only:default", &HashSet::new())
+            .await
+            .is_none());
+        assert!(state
+            .select_best_node("remote-only", &sample_profile(), false, &HashSet::new())
+            .await
+            .is_none());
     }
 }

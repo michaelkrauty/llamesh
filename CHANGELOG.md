@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.5] - 2026-12-22
+
+### Fixed
+
+- Reject inbound HTTP and Noise gossip with `403 Forbidden` when `cluster.enabled` is false. Previously, `/cluster/gossip` remained open even on standalone nodes, allowing peer injection when Noise and cluster mTLS were both disabled.
+- Ignore self-origin gossip snapshots (`origin.node_id == self`) and filter self out of peer selectors so a node cannot insert itself into its peer map and forward requests to itself.
+- Canonicalize bare `host:port` cluster seed targets consistently across HTTP gossip, Noise gossip, self-skip checks, and circuit-breaker keys so seeds neither fail HTTP gossip nor send duplicate gossip.
+- Prune peers that remain unreachable past the retention window, evict version-incompatible peers, and exclude stale or version-rejected peers from `/v1/models`.
+- Reject invalid peer `node_id` values (empty, `#`-prefixed, whitespace, or control characters) in `KnownPeers` and in `NodeConfig::validate` when cluster Noise is enabled, preventing line injection or corrupted entries in the `known_peers` file.
+
 ## [1.24.4] - 2026-12-22
 
 ### Fixed
