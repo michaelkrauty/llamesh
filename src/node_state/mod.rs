@@ -75,6 +75,7 @@ pub enum NodeError {
     Other(#[from] anyhow::Error),
 }
 
+use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 /// Transferred from a detached retirement task to its caller. Keeping this in
@@ -199,6 +200,8 @@ pub struct NodeState {
     /// construction too, so the file is only ever replaced by a newer state.
     metrics_persist_lock: Arc<tokio::sync::Mutex<()>>,
     pub shutdown_notify: Arc<Notify>,
+    /// Non-zero exit code recorded when a second shutdown signal triggers forced exit.
+    pub forced_exit_code: Arc<AtomicI32>,
     /// Index for O(1) model lookups
     model_index: Arc<ModelIndex>,
     /// Memory sampler for VRAM and system memory measurement.
@@ -689,6 +692,7 @@ impl NodeState {
             rebuild_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
             shutdown_notify: Arc::new(Notify::new()),
+            forced_exit_code: Arc::new(AtomicI32::new(0)),
             model_index,
             memory_sampler: Arc::new(MemorySampler::new()),
             discovery,
@@ -4346,21 +4350,67 @@ impl NodeState {
     pub async fn shutdown_all_instances(&self) {
         info!("Shutting down all instances...");
         let mut instances_map = self.instances.write().await;
-        let mut instances = Vec::new();
-        for (id, inst_lock) in instances_map.drain() {
-            instances.push((id, inst_lock));
-        }
+        let instances: Vec<_> = instances_map.drain().map(|(_, inst)| inst).collect();
         drop(instances_map);
 
-        for (_, inst_lock) in instances {
+        futures::future::join_all(instances.into_iter().map(|inst_lock| async move {
             let port = {
                 let inst = inst_lock.read().await;
                 self.stop_and_cleanup_instance(&inst, "manual").await;
                 inst.port
             };
             self.release_port(port).await;
-        }
+        }))
+        .await;
         info!("All instances shut down.");
+    }
+
+    /// Immediately `SIGKILL` every running or tearing-down child instance.
+    ///
+    /// Used on a second shutdown signal so forced exit never leaves child
+    /// processes orphaned on PID 1 holding VRAM or ports.
+    pub async fn force_kill_all_instances(&self) {
+        info!("Force-killing all instances...");
+
+        // Send SIGKILL synchronously to every PID still held by a reservation
+        // (which covers both active instances and children already transferred
+        // to a graceful reaper during an in-progress shutdown or eviction).
+        #[cfg(unix)]
+        for commitment in self.spawn_reservations.snapshot().entries.values() {
+            if let Some(pid) = commitment.pid {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+        }
+
+        let instances: Vec<_> = {
+            let mut instances_map = self.instances.write().await;
+            instances_map.drain().map(|(_, inst)| inst).collect()
+        };
+
+        futures::future::join_all(instances.into_iter().map(|inst_lock| async move {
+            let inst = inst_lock.read().await;
+            if let Err(e) = inst.force_stop().await {
+                error!("Failed to force-kill instance {}: {}", inst.id, e);
+            }
+        }))
+        .await;
+
+        // Give any in-flight reapers a brief bounded window to observe the
+        // SIGKILL exit and clear their reservations before process exit.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while self
+            .spawn_reservations
+            .snapshot()
+            .entries
+            .values()
+            .any(|entry| entry.pid.is_some())
+            && Instant::now() < wait_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     pub async fn is_idle(&self) -> bool {
@@ -7177,5 +7227,176 @@ models:
             .select_best_node("remote-only", &sample_profile(), false, &HashSet::new())
             .await
             .is_none());
+    }
+
+    async fn spawn_test_shell_child(script: &str) -> (tokio::process::Child, u32) {
+        use tokio::io::AsyncReadExt;
+
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn test shell child");
+        let mut stdout = child.stdout.take().unwrap();
+        let mut ready = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_exact(&mut ready))
+            .await
+            .expect("child timed out signaling readiness")
+            .expect("child failed to write ready marker");
+        assert_eq!(&ready, b"ready");
+        let pid = child.id().expect("child pid");
+        (child, pid)
+    }
+
+    #[tokio::test]
+    async fn shutdown_all_instances_stops_children_concurrently() {
+        let mut config = minimal_node_config();
+        config.cluster.enabled = false;
+        let build_manager = BuildManager::new(config.llama_cpp.clone());
+        let state = NodeState::new(config, Cookbook { models: vec![] }, build_manager)
+            .await
+            .unwrap();
+
+        // Each child traps SIGTERM and sleeps 1.5s before exiting.
+        // Stopping 3 serially takes >= 4.5s; stopping concurrently takes ~1.5s.
+        let mut pids = Vec::new();
+        for i in 0..3 {
+            let (child, pid) = spawn_test_shell_child(
+                "trap 'sleep 1.5; exit 0' TERM; printf ready; while :; do sleep 0.1; done",
+            )
+            .await;
+            pids.push(pid);
+            let inst = Instance::new(
+                format!("concurrent-stop-{i}"),
+                "test".into(),
+                "default".into(),
+                "127.0.0.1".into(),
+                19000 + i as u16,
+                "hash".into(),
+                false,
+            );
+            *inst.child.lock() = Some(child);
+            state
+                .instances
+                .write()
+                .await
+                .insert(inst.id.clone(), Arc::new(RwLock::new(inst)));
+        }
+
+        let started = Instant::now();
+        state.shutdown_all_instances().await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "shutdown_all_instances should stop instances concurrently (~1.5s, not >=4.5s); took {elapsed:?}"
+        );
+        assert!(state.instances.read().await.is_empty());
+        #[cfg(unix)]
+        for pid in pids {
+            assert!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err(),
+                "child pid {pid} should be terminated and reaped"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn force_kill_all_instances_kills_sigterm_ignoring_children() {
+        let mut config = minimal_node_config();
+        config.cluster.enabled = false;
+        let build_manager = BuildManager::new(config.llama_cpp.clone());
+        let state = Arc::new(
+            NodeState::new(config, Cookbook { models: vec![] }, build_manager)
+                .await
+                .unwrap(),
+        );
+
+        // Child 1: still registered in `state.instances` and ignoring SIGTERM.
+        let (child_active, pid_active) =
+            spawn_test_shell_child("trap '' TERM; printf ready; exec sleep 60").await;
+        let mut inst_active = Instance::new(
+            "force-kill-active".into(),
+            "test".into(),
+            "default".into(),
+            "127.0.0.1".into(),
+            19010,
+            "hash".into(),
+            false,
+        );
+        let mut res_active = state
+            .spawn_reservations
+            .reserve("test:default".into(), (0, 0), None);
+        res_active.memory().set_pid(pid_active);
+        inst_active.memory_reservation = Some(res_active.memory());
+        *inst_active.child.lock() = Some(child_active);
+        res_active.handoff();
+
+        // Child 2: already in a graceful `shutdown_all_instances` (10s SIGTERM wait)
+        // and ignoring SIGTERM, tracked via `spawn_reservations`.
+        let (child_stopping, pid_stopping) =
+            spawn_test_shell_child("trap '' TERM; printf ready; exec sleep 60").await;
+        let mut inst_stopping = Instance::new(
+            "force-kill-stopping".into(),
+            "test".into(),
+            "default".into(),
+            "127.0.0.1".into(),
+            19011,
+            "hash".into(),
+            false,
+        );
+        let mut res_stopping =
+            state
+                .spawn_reservations
+                .reserve("test:default".into(), (0, 0), None);
+        res_stopping.memory().set_pid(pid_stopping);
+        inst_stopping.memory_reservation = Some(res_stopping.memory());
+        *inst_stopping.child.lock() = Some(child_stopping);
+        res_stopping.handoff();
+
+        state.instances.write().await.insert(
+            inst_stopping.id.clone(),
+            Arc::new(RwLock::new(inst_stopping)),
+        );
+
+        // Start graceful shutdown on child 2 (it will drain `instances` and enter
+        // the 10s SIGTERM grace window).
+        let shutdown_state = state.clone();
+        let graceful_task = tokio::spawn(async move {
+            shutdown_state.shutdown_all_instances().await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !state.instances.read().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("graceful shutdown should drain instances map");
+
+        // Insert child 1 into `instances` so `force_kill_all_instances` must handle
+        // both active map entries and already-draining reservations.
+        state
+            .instances
+            .write()
+            .await
+            .insert(inst_active.id.clone(), Arc::new(RwLock::new(inst_active)));
+
+        let started = Instant::now();
+        state.force_kill_all_instances().await;
+        let elapsed = started.elapsed();
+
+        graceful_task.await.unwrap();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "force_kill_all_instances should kill SIGTERM-ignoring children immediately; took {elapsed:?}"
+        );
+        assert!(state.instances.read().await.is_empty());
+        #[cfg(unix)]
+        for pid in [pid_active, pid_stopping] {
+            assert!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_err(),
+                "child pid {pid} should be dead and reaped after force_kill_all_instances"
+            );
+        }
     }
 }

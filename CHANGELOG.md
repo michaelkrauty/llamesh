@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.8] - 2026-12-22
+
+### Fixed
+
+- Add a 100 ms backoff on TCP listener `accept()` errors so descriptor exhaustion (`EMFILE`) cannot busy-loop and flood logs.
+- Enable TCP keepalive on accepted Noise connections and watch the forwarding peer connection during Noise response streaming so a disconnected peer breaks a stalled stream and releases the serving node's slot instead of pinning it indefinitely.
+- Stop managed instances concurrently during shutdown instead of serially, and force-kill active or tearing-down child instances (exiting non-zero) on a second shutdown signal instead of calling `process::exit(0)` and orphaning children.
+- Log cookbook watcher creation and `watch()` errors via `tracing::error!` instead of `eprintln!`, and log `"Started cookbook file watcher"` only after `watch()` succeeds.
+- Strip URL credentials (`user:pass@`) from `llama.cpp` `git clone` log lines and build error strings (`last_build_error`).
+
 ## [1.24.7] - 2026-12-22
 
 ### Fixed

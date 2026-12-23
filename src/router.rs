@@ -1,5 +1,5 @@
 use crate::config::Profile;
-use crate::connection::ConnectionHandle;
+use crate::connection::{ConnectionHandle, DISCONNECT_POLL_INTERVAL};
 use crate::errors::AppError;
 use crate::instance::Instance;
 use crate::metrics::{HashMetrics, Metrics};
@@ -31,8 +31,6 @@ use std::{
 use tokio::sync::RwLock;
 use tokio::time::timeout;
 use tracing::{error, info, warn, Instrument};
-
-const DISCONNECT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Response header naming the kind of backend a relayed response came from.
 /// Set to `upstream` on a response from an external upstream; a response from

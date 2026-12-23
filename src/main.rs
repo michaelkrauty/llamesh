@@ -224,9 +224,12 @@ async fn main() -> anyhow::Result<()> {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<notify::Result<notify::Event>>(16);
 
         // Spawn the watcher in a blocking thread since notify uses std channels
-        let watched_dir = cookbook_dir.clone();
+        let watched_dir = cookbook_dir;
+        let watched_cookbook_path = canonical_cookbook_path;
+        let watcher_thread_span = span.clone();
         let rt = tokio::runtime::Handle::current();
         std::thread::spawn(move || {
+            let _entered = watcher_thread_span.enter();
             let rt = rt.clone();
             let tx = tx;
 
@@ -238,15 +241,33 @@ async fn main() -> anyhow::Result<()> {
             ) {
                 Ok(w) => w,
                 Err(e) => {
-                    eprintln!("Failed to create cookbook file watcher: {e}");
+                    error!(
+                        event = "cookbook_watcher_failed",
+                        path = %watched_cookbook_path.display(),
+                        watched_dir = %watched_dir.display(),
+                        error = %e,
+                        "Failed to create cookbook file watcher"
+                    );
                     return;
                 }
             };
 
             if let Err(e) = watcher.watch(&watched_dir, RecursiveMode::NonRecursive) {
-                eprintln!("Failed to watch cookbook directory: {e}");
+                error!(
+                    event = "cookbook_watcher_failed",
+                    path = %watched_cookbook_path.display(),
+                    watched_dir = %watched_dir.display(),
+                    error = %e,
+                    "Failed to watch cookbook directory"
+                );
                 return;
             }
+
+            info!(
+                path = %watched_cookbook_path.display(),
+                watched_dir = %watched_dir.display(),
+                "Started cookbook file watcher"
+            );
 
             // Keep the watcher alive until shutdown signal received
             // Using recv() which blocks until message or channel disconnection
@@ -257,12 +278,6 @@ async fn main() -> anyhow::Result<()> {
         // Handle events in async context
         tokio::spawn(
             async move {
-                info!(
-                    path = %canonical_cookbook_path.display(),
-                    watched_dir = %cookbook_dir.display(),
-                    "Started cookbook file watcher"
-                );
-
                 while let Some(event_result) = rx.recv().await {
                     match event_result {
                         Ok(event) => {
@@ -534,6 +549,18 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(discovery) = shutdown_state.discovery.clone() {
         tokio::task::spawn_blocking(move || discovery.shutdown()).await?;
+    }
+
+    let forced_exit = shutdown_state
+        .forced_exit_code
+        .load(std::sync::atomic::Ordering::Acquire);
+    if forced_exit != 0 {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            shutdown_state.force_kill_all_instances(),
+        )
+        .await;
+        std::process::exit(forced_exit);
     }
 
     Ok(())
