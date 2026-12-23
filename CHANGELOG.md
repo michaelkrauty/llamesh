@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.24.9] - 2026-12-22
+
+### Fixed
+
+- Replace vacuous assertions in the local and peer-forward cancellation integration tests so they verify mid-flight entry, actual client abort, abandonment counters, and slot release before the backend stall ends, and remove the mislabeled duplicate body-buffer test.
+- Harden integration-test startup helpers with bounded port-availability checks, child-alive readiness polling (preventing stale listeners from masking failed proxy starts), and isolated test port ranges.
+
 ## [1.24.8] - 2026-12-22
 
 ### Fixed

@@ -449,6 +449,7 @@ where
     let log_path = root.join(format!("tests/node_{}.log", spec.suffix));
     let log = std::fs::File::create(&log_path).unwrap();
     cleanup_by_port_range_pattern(spec.port_pattern).await;
+    common::wait_for_bindable(spec.listen_addr).await;
     let mut child = tokio::process::Command::new(llamesh_binary(&root))
         .arg("--config")
         .arg(&config_path)
@@ -476,7 +477,7 @@ where
         cookbook_path: cookbook_path.clone(),
         log_path: log_path.clone(),
     };
-    let outcome = if wait_for_ready(&ctx.base_url).await {
+    let outcome = if wait_for_ready(&mut child, &ctx.base_url).await {
         AssertUnwindSafe(body(ctx)).catch_unwind().await
     } else {
         Err(Box::new(format!("{}: llamesh did not become ready", spec.suffix)) as _)

@@ -286,6 +286,7 @@ async fn reload_drains_orphaned_instances() {
         .await
         .unwrap();
 
+    common::wait_for_bindable(LISTEN_ADDR).await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -296,7 +297,7 @@ async fn reload_drains_orphaned_instances() {
         .expect("failed to start proxy");
 
     assert!(
-        wait_for_ready(BASE_URL).await,
+        wait_for_ready(&mut proxy_process, BASE_URL).await,
         "proxy failed to become ready"
     );
 

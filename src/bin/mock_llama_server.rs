@@ -479,8 +479,7 @@ async fn chat_completions(
 
         Sse::new(stream).into_response()
     } else {
-        // Deterministic short path when slow-body is engaged, so tests can
-        // predict when headers reach the client and time their cancellation.
+        // Skip the generation delay for slow-body tests.
         let slow_body_ms = std::env::var("MOCK_SLOW_BODY_MS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok());
@@ -530,6 +529,10 @@ async fn chat_completions(
                             (1, first, second, delay_ms),
                         )),
                         1 => {
+                            // Signal only once the first half has been yielded.
+                            if let Some(path) = std::env::var_os("MOCK_SLOW_BODY_MARKER") {
+                                tokio::fs::write(path, b"").await.expect("mark body stall");
+                            }
                             sleep(Duration::from_millis(delay_ms)).await;
                             Some((
                                 Ok::<Bytes, Infallible>(second.clone()),

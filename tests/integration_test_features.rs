@@ -21,7 +21,7 @@ async fn test_embeddings_and_rerank() {
     let config_content = format!(
         r#"
 node_id: "test-node"
-listen_addr: "127.0.0.1:9200"
+listen_addr: "127.0.0.1:9207"
 metrics_path: "./tests/metrics_features.json"
 max_vram_mb: 1048576
 max_sysmem_mb: 1024
@@ -82,6 +82,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9207").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -92,7 +93,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9200").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9207").await,
         "Proxy failed to become ready"
     );
 
@@ -104,7 +105,7 @@ models:
         "input": "Hello world"
     });
     let resp = client
-        .post("http://127.0.0.1:9200/v1/embeddings")
+        .post("http://127.0.0.1:9207/v1/embeddings")
         .json(&body)
         .send()
         .await
@@ -123,7 +124,7 @@ models:
     });
     // Note: The proxy exposes /v1/rerank or /rerank. Let's try /v1/rerank
     let resp = client
-        .post("http://127.0.0.1:9200/v1/rerank")
+        .post("http://127.0.0.1:9207/v1/rerank")
         .json(&body)
         .send()
         .await
@@ -140,7 +141,7 @@ models:
         "messages": [{"role": "user", "content": "Hello"}]
     });
     let resp = client
-        .post("http://127.0.0.1:9200/v1/chat/completions")
+        .post("http://127.0.0.1:9207/v1/chat/completions")
         .json(&body)
         .send()
         .await

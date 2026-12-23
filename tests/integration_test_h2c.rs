@@ -120,6 +120,7 @@ async fn test_h2c_idle_connection_closed_by_watchdog() {
         write_watchdog_fixtures(&root, "h2c_idle", 9203, 13220).await;
     let proxy_bin = llamesh_binary(&root);
 
+    common::wait_for_bindable("127.0.0.1:9203").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -130,7 +131,7 @@ async fn test_h2c_idle_connection_closed_by_watchdog() {
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9203").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9203").await,
         "Proxy failed to become ready"
     );
 
@@ -194,6 +195,7 @@ async fn test_h2c_stalled_preface_closed_by_watchdog() {
         write_watchdog_fixtures(&root, "h2c_stall", 9204, 13230).await;
     let proxy_bin = llamesh_binary(&root);
 
+    common::wait_for_bindable("127.0.0.1:9204").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -204,7 +206,7 @@ async fn test_h2c_stalled_preface_closed_by_watchdog() {
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9204").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9204").await,
         "Proxy failed to become ready"
     );
 
@@ -310,6 +312,7 @@ models:
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9202").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -320,7 +323,7 @@ models:
         .expect("Failed to start proxy");
 
     assert!(
-        wait_for_ready("http://127.0.0.1:9202").await,
+        wait_for_ready(&mut proxy_process, "http://127.0.0.1:9202").await,
         "Proxy failed to become ready"
     );
 

@@ -78,7 +78,8 @@ models:
         .await
         .unwrap();
 
-    let proxy_process = tokio::process::Command::new(&proxy_bin)
+    common::wait_for_bindable(&listen).await;
+    let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
         .arg("--cookbook")
@@ -88,7 +89,10 @@ models:
         .expect("Failed to start proxy");
 
     let addr = format!("http://{listen}");
-    assert!(wait_for_ready(&addr).await, "Proxy failed to become ready");
+    assert!(
+        wait_for_ready(&mut proxy_process, &addr).await,
+        "Proxy failed to become ready"
+    );
 
     (proxy_process, addr)
 }

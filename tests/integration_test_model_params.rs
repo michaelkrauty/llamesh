@@ -127,6 +127,7 @@ async fn test_parsed_params_survive_instance_eviction() {
         .await
         .unwrap();
 
+    common::wait_for_bindable("127.0.0.1:9205").await;
     let mut proxy_process = tokio::process::Command::new(&proxy_bin)
         .arg("--config")
         .arg(&config_path)
@@ -136,7 +137,10 @@ async fn test_parsed_params_survive_instance_eviction() {
         .spawn()
         .expect("Failed to start proxy");
 
-    assert!(wait_for_ready(BASE).await, "Proxy failed to become ready");
+    assert!(
+        wait_for_ready(&mut proxy_process, BASE).await,
+        "Proxy failed to become ready"
+    );
 
     let client = reqwest::Client::new();
 
@@ -248,8 +252,12 @@ async fn test_parsed_params_survive_immediate_restart() {
             .expect("Failed to start proxy")
     };
 
+    common::wait_for_bindable("127.0.0.1:9206").await;
     let mut proxy_process = spawn_proxy();
-    assert!(wait_for_ready(RBASE).await, "Proxy failed to become ready");
+    assert!(
+        wait_for_ready(&mut proxy_process, RBASE).await,
+        "Proxy failed to become ready"
+    );
 
     let client = reqwest::Client::new();
     let body = serde_json::json!({
@@ -281,9 +289,10 @@ async fn test_parsed_params_survive_immediate_restart() {
     );
     graceful_stop(&mut proxy_process).await;
 
+    common::wait_for_bindable("127.0.0.1:9206").await;
     let mut proxy_process = spawn_proxy();
     assert!(
-        wait_for_ready(RBASE).await,
+        wait_for_ready(&mut proxy_process, RBASE).await,
         "Proxy failed to become ready after restart"
     );
     let params = fetch_parsed_params_at(RBASE, &client)
