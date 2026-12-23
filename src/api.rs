@@ -139,32 +139,39 @@ impl<T: serde::de::DeserializeOwned> FromRequest<Arc<NodeState>> for TimedJson<T
 }
 
 /// Waits for SIGINT/SIGTERM, sets draining=true, notifies waiters, then returns.
-async fn wait_for_shutdown_signal(state: Arc<NodeState>) {
-    #[cfg(unix)]
-    {
-        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
-            Ok(mut terminate_stream) => {
-                tokio::select! {
-                    _ = signal::ctrl_c() => {},
-                    _ = terminate_stream.recv() => {},
-                }
+#[cfg(unix)]
+async fn wait_for_shutdown_signal(state: Arc<NodeState>) -> Option<signal::unix::Signal> {
+    let terminate_stream = match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+        Ok(mut stream) => {
+            tokio::select! {
+                _ = signal::ctrl_c() => {},
+                _ = stream.recv() => {},
             }
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to install SIGTERM handler: {}, using ctrl_c only",
-                    e
-                );
-                let _ = signal::ctrl_c().await;
-            }
+            Some(stream)
         }
-    }
+        Err(e) => {
+            tracing::warn!(
+                "Failed to install SIGTERM handler: {}, using ctrl_c only",
+                e
+            );
+            let _ = signal::ctrl_c().await;
+            None
+        }
+    };
 
-    #[cfg(not(unix))]
-    {
-        if let Err(e) = signal::ctrl_c().await {
-            tracing::error!("Failed to install Ctrl+C handler: {}", e);
-            // Fall through - shutdown will happen via other means
-        }
+    tracing::info!("Signal received, starting graceful shutdown");
+    state.begin_shutdown_drain().await;
+    // Gossip now, so peers learn this node is no longer ready and stop
+    // routing to it, rather than at the next periodic round.
+    state.gossip_trigger.notify_one();
+    terminate_stream
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal(state: Arc<NodeState>) {
+    if let Err(e) = signal::ctrl_c().await {
+        tracing::error!("Failed to install Ctrl+C handler: {}", e);
+        // Fall through - shutdown will happen via other means
     }
 
     tracing::info!("Signal received, starting graceful shutdown");
@@ -174,36 +181,85 @@ async fn wait_for_shutdown_signal(state: Arc<NodeState>) {
     state.gossip_trigger.notify_one();
 }
 
-/// Spawns a background task that force-exits on second signal.
-fn spawn_force_exit_listener() {
-    tokio::spawn(async {
-        #[cfg(unix)]
-        {
-            match signal::unix::signal(signal::unix::SignalKind::terminate()) {
-                Ok(mut terminate_stream) => {
-                    tokio::select! {
-                        _ = signal::ctrl_c() => {},
-                        _ = terminate_stream.recv() => {},
+/// Spawns a background task that force-kills child instances and exits non-zero
+/// on a second shutdown signal.
+fn spawn_force_exit_listener(
+    state: Arc<NodeState>,
+    #[cfg(unix)] terminate_stream: Option<signal::unix::Signal>,
+) {
+    let span = Span::current();
+    tokio::spawn(
+        async move {
+            let exit_code = {
+                #[cfg(unix)]
+                {
+                    let stream = match terminate_stream {
+                        Some(stream) => Some(stream),
+                        None => match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+                            Ok(stream) => Some(stream),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to install SIGTERM handler for force-exit: {}",
+                                    e
+                                );
+                                None
+                            }
+                        },
+                    };
+                    match stream {
+                        Some(mut terminate_stream) => {
+                            tokio::select! {
+                                res = signal::ctrl_c() => {
+                                    if let Err(e) = res {
+                                        tracing::error!(
+                                            "Failed to install Ctrl+C handler for force-exit: {}",
+                                            e
+                                        );
+                                        return;
+                                    }
+                                    130
+                                }
+                                res = terminate_stream.recv() => {
+                                    if res.is_none() {
+                                        return;
+                                    }
+                                    143
+                                }
+                            }
+                        }
+                        None => {
+                            if let Err(e) = signal::ctrl_c().await {
+                                tracing::error!(
+                                    "Failed to install Ctrl+C handler for force-exit: {}",
+                                    e
+                                );
+                                return;
+                            }
+                            130
+                        }
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("Failed to install SIGTERM handler for force-exit: {}", e);
-                    let _ = signal::ctrl_c().await;
+
+                #[cfg(not(unix))]
+                {
+                    if let Err(e) = signal::ctrl_c().await {
+                        tracing::error!("Failed to install Ctrl+C handler for force-exit: {}", e);
+                        return;
+                    }
+                    130
                 }
-            }
-        }
+            };
 
-        #[cfg(not(unix))]
-        {
-            if let Err(e) = signal::ctrl_c().await {
-                tracing::error!("Failed to install Ctrl+C handler for force-exit: {}", e);
-                return;
-            }
+            tracing::warn!(
+                exit_code,
+                "Second signal received, force-killing instances and exiting"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(2), state.force_kill_all_instances())
+                .await;
+            std::process::exit(exit_code);
         }
-
-        tracing::info!("Second signal received, forcing immediate shutdown");
-        std::process::exit(0);
-    });
+        .instrument(span),
+    );
 }
 
 async fn metrics_json_handler(
@@ -486,6 +542,9 @@ pub async fn start_server(config: NodeConfig, node_state: NodeState) -> anyhow::
                     Ok(v) => v,
                     Err(e) => {
                         tracing::warn!("Accept failed: {}", e);
+                        // Back off briefly so persistent accept errors (e.g. EMFILE)
+                        // cannot spin CPU and flood logs.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                 }
@@ -939,6 +998,14 @@ async fn handle_noise_connection(
         }
     };
 
+    if let Err(e) = cluster::set_peer_tcp_keepalive(&tcp_stream) {
+        tracing::debug!(
+            remote_addr = %remote_addr,
+            error = %e,
+            "Failed to enable TCP keepalive on Noise connection"
+        );
+    }
+
     // Perform noise handshake with timeout to prevent stalled connections
     // from holding a Tokio task indefinitely
     let mut tcp_stream = tcp_stream;
@@ -1006,6 +1073,7 @@ async fn handle_noise_connection(
     // Handle requests over the encrypted channel
     let mut session = session;
     let mut tcp_stream = tcp_stream;
+    let conn_handle = ConnectionHandle::new(tcp_stream.as_raw_fd());
 
     loop {
         // Read encrypted HTTP request
@@ -1044,14 +1112,22 @@ async fn handle_noise_connection(
                 // the peer aborted its forward), the router detects the close
                 // and abandons the request instead of queueing/generating for a
                 // client that is already gone.
-                let conn_handle = ConnectionHandle::new(tcp_stream.as_raw_fd());
-                handle_noise_http_request(state.clone(), conn_handle, request).await
+                handle_noise_http_request(state.clone(), conn_handle.clone(), request).await
             }
         };
 
-        if let Err(e) = send_noise_response(&mut session, &mut tcp_stream, response).await {
+        if let Err(e) = send_noise_response_until_disconnect(
+            &mut session,
+            &mut tcp_stream,
+            &conn_handle,
+            crate::connection::DISCONNECT_POLL_INTERVAL,
+            response,
+        )
+        .await
+        {
             tracing::debug!(
                 remote_addr = %remote_addr,
+                peer_node_id = %peer_node_id,
                 error = %e,
                 "Failed to send Noise response"
             );
@@ -1175,6 +1251,46 @@ async fn send_noise_response(
     crate::noise::transport::send_body_end(session, stream).await
 }
 
+/// Send a Noise response while racing the whole send against one persistent
+/// disconnect watcher on the peer's TCP socket. If the forwarding peer closes
+/// the connection mid-stream (for example, while the backend is silent between
+/// chunks), this cancels `send_noise_response` and drops the streaming body
+/// promptly so the serving node releases its slot. Callers must break out of
+/// the Noise connection loop on any `Err` without reusing the session.
+async fn send_noise_response_until_disconnect(
+    session: &mut crate::noise::handshake::NoiseSession,
+    stream: &mut tokio::net::TcpStream,
+    conn_handle: &ConnectionHandle,
+    poll_interval: Duration,
+    response: axum::response::Response,
+) -> crate::noise::Result<()> {
+    if conn_handle.is_client_gone() {
+        tracing::info!(
+            event = "client_disconnected",
+            stage = "noise_response",
+            "Forwarding peer disconnected before sending Noise response"
+        );
+        return Err(crate::noise::NoiseError::Transport(
+            "Peer disconnected before sending Noise response".into(),
+        ));
+    }
+
+    tokio::select! {
+        biased;
+        res = send_noise_response(session, stream, response) => res,
+        _ = crate::connection::poll_client_disconnect(conn_handle, poll_interval) => {
+            tracing::info!(
+                event = "client_disconnected",
+                stage = "noise_response",
+                "Forwarding peer disconnected while sending Noise response"
+            );
+            Err(crate::noise::NoiseError::Transport(
+                "Peer disconnected while sending Noise response".into(),
+            ))
+        }
+    }
+}
+
 async fn wait_for_drain(state: &NodeState) {
     let grace = state.config.shutdown_grace_period_seconds;
     let start = std::time::Instant::now();
@@ -1221,8 +1337,15 @@ fn spawn_signal_listener(state: Arc<NodeState>) {
     let span = Span::current();
     tokio::spawn(
         async move {
-            wait_for_shutdown_signal(state).await;
-            spawn_force_exit_listener();
+            #[cfg(unix)]
+            let terminate_stream = wait_for_shutdown_signal(state.clone()).await;
+            #[cfg(not(unix))]
+            wait_for_shutdown_signal(state.clone()).await;
+
+            #[cfg(unix)]
+            spawn_force_exit_listener(state, terminate_stream);
+            #[cfg(not(unix))]
+            spawn_force_exit_listener(state);
         }
         .instrument(span),
     );
@@ -1345,5 +1468,115 @@ mod tests {
         // returns "unknown"; the endpoint surfaces that verbatim.
         let payload = version_payload("1.2.3", Some("unknown"));
         assert_eq!(payload["llama_cpp_version"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn send_noise_response_until_disconnect_drops_stalled_body_on_peer_close() {
+        use crate::noise::{handshake, keypair::NodeKeypair, token, transport};
+        use bytes::Bytes;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let server_keypair = NodeKeypair::generate();
+        let client_keypair = NodeKeypair::generate();
+        let cluster_token = token::generate();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_kp = server_keypair.clone();
+        let server_tok = cluster_token.clone();
+        let server_handshake = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let session = handshake::respond(&mut stream, &server_kp, &server_tok, "server")
+                .await
+                .unwrap();
+            (session, stream)
+        });
+
+        let mut client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client_session = handshake::initiate(
+            &mut client_stream,
+            &client_keypair,
+            &cluster_token,
+            "client",
+        )
+        .await
+        .unwrap();
+        let (mut server_session, mut server_stream) = server_handshake.await.unwrap();
+        let conn_handle = ConnectionHandle::new(server_stream.as_raw_fd());
+
+        let body_dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropGuard(body_dropped.clone());
+        let stalled_stream = futures::stream::unfold((false, guard), |(sent, guard)| async move {
+            if !sent {
+                Some((
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"chunk-1")),
+                    (true, guard),
+                ))
+            } else {
+                let _keep_alive = guard;
+                std::future::pending().await
+            }
+        });
+        let response = axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .body(Body::from_stream(stalled_stream))
+            .unwrap();
+
+        let send_task = tokio::spawn(async move {
+            send_noise_response_until_disconnect(
+                &mut server_session,
+                &mut server_stream,
+                &conn_handle,
+                Duration::from_millis(50),
+                response,
+            )
+            .await
+        });
+
+        let head = transport::recv_response_head(&mut client_session, &mut client_stream)
+            .await
+            .unwrap();
+        assert_eq!(head.status, 200);
+        let first_chunk = if !head.first_body.is_empty() {
+            head.first_body.to_vec()
+        } else {
+            transport::recv_data(
+                &mut client_session,
+                &mut client_stream,
+                Some(Duration::from_secs(2)),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(first_chunk, b"chunk-1");
+        assert!(
+            !body_dropped.load(Ordering::SeqCst),
+            "stalled body should still be alive while peer is connected"
+        );
+
+        // Peer vanishes mid-stream while the backend stays silent.
+        drop(client_stream);
+        drop(client_session);
+
+        let send_res = tokio::time::timeout(Duration::from_secs(2), send_task)
+            .await
+            .expect("send_noise_response_until_disconnect should abort promptly on peer close")
+            .unwrap();
+        assert!(
+            send_res.is_err(),
+            "stalled Noise response send should return Err on peer disconnect"
+        );
+        assert!(
+            body_dropped.load(Ordering::SeqCst),
+            "aborting the Noise response send must drop the streaming body"
+        );
     }
 }

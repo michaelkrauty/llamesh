@@ -207,14 +207,16 @@ impl BuildManager {
 
         let repo_path = Path::new(&self.config.repo_path);
         if !repo_path.exists() {
-            info!("Cloning llama.cpp from {}", self.config.repo_url);
+            let safe_repo_url = redact_url_userinfo(&self.config.repo_url);
+            info!("Cloning llama.cpp from {}", safe_repo_url);
             run_command(
                 Command::new("git")
                     .arg("clone")
                     .arg(&self.config.repo_url)
                     .arg(repo_path),
             )
-            .await?;
+            .await
+            .map_err(|e| redact_url_in_error(e, &self.config.repo_url, &safe_repo_url))?;
         }
 
         // Fetch and checkout
@@ -957,6 +959,49 @@ where
             };
         }
     })
+}
+
+/// Strip any `user[:pass]@` userinfo from a repository URL so credentials are
+/// never written to logs or build-status error messages. Non-credential URLs,
+/// SCP-style git remotes, and local paths are returned unchanged.
+fn redact_url_userinfo(raw: &str) -> String {
+    if let Ok(mut url) = reqwest::Url::parse(raw) {
+        if url.username().is_empty() && url.password().is_none() {
+            return raw.to_string();
+        }
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        return url.to_string();
+    }
+
+    // Fallback for malformed URLs that still carry `scheme://userinfo@host/...`
+    // (for example, an unescaped `@` inside a password).
+    if let Some(scheme_end) = raw.find("://") {
+        let prefix = &raw[..scheme_end + 3];
+        let rest = &raw[scheme_end + 3..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            return format!("{prefix}{}{}", &authority[at_pos + 1..], &rest[auth_end..]);
+        }
+    }
+
+    raw.to_string()
+}
+
+fn redact_url_in_error(err: anyhow::Error, raw_url: &str, safe_url: &str) -> anyhow::Error {
+    if raw_url.is_empty() || raw_url == safe_url {
+        return err;
+    }
+    let debug_raw = format!("{raw_url:?}");
+    let debug_safe = format!("{safe_url:?}");
+    let escaped_raw = &debug_raw[1..debug_raw.len() - 1];
+    let escaped_safe = &debug_safe[1..debug_safe.len() - 1];
+    let msg = err
+        .to_string()
+        .replace(raw_url, safe_url)
+        .replace(escaped_raw, escaped_safe);
+    anyhow!(msg)
 }
 
 async fn run_command(cmd: &mut Command) -> Result<()> {
@@ -2454,5 +2499,102 @@ fi
         );
 
         let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    }
+
+    #[test]
+    fn redact_url_userinfo_strips_credentials_and_preserves_plain_urls() {
+        assert_eq!(
+            redact_url_userinfo("https://alice:s3cr3t@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://ghp_tokenonly@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://:passonly@github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_userinfo("http://user:p%40ss@example.com:8443/org/repo.git?ref=main#top"),
+            "http://example.com:8443/org/repo.git?ref=main#top"
+        );
+        assert_eq!(
+            redact_url_userinfo("ssh://git:secret@example.com/org/repo.git"),
+            "ssh://example.com/org/repo.git"
+        );
+        // Malformed authority with an unescaped '@' in the password still strips userinfo.
+        assert_eq!(
+            redact_url_userinfo("https://user:p@ss@example.com/org/repo.git"),
+            "https://example.com/org/repo.git"
+        );
+
+        // Non-credential URLs, SCP remotes, and local paths are preserved verbatim.
+        for plain in [
+            "https://github.com/ggml-org/llama.cpp.git",
+            "https://example.com",
+            "git@github.com:org/repo.git",
+            "/tmp/local-repo",
+            "./relative/repo",
+            "",
+        ] {
+            assert_eq!(redact_url_userinfo(plain), plain);
+        }
+    }
+
+    #[tokio::test]
+    async fn clone_failure_redacts_credentials_from_error_and_build_status() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        // Grab an unused local port so `git clone` fails immediately with
+        // ECONNREFUSED without touching the network.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let raw_url = format!("http://cloneuser:supersecret@127.0.0.1:{closed_port}/repo.git");
+        let expected_safe_url = format!("http://127.0.0.1:{closed_port}/repo.git");
+        let repo_path = temp_dir.path().join("missing-repo");
+        let build_path = temp_dir.path().join("build");
+
+        let config = crate::config::LlamaCppConfig {
+            repo_url: raw_url,
+            repo_path: repo_path.to_string_lossy().to_string(),
+            build_path: build_path.to_string_lossy().to_string(),
+            binary_path: build_path
+                .join("bin")
+                .join("llama-server")
+                .to_string_lossy()
+                .to_string(),
+            branch: "master".into(),
+            build_args: vec![],
+            build_command_args: vec![],
+            auto_update_interval_seconds: 0,
+            enabled: true,
+            keep_builds: 3,
+        };
+
+        let manager = BuildManager::new(config);
+        let err = manager.update_and_build().await.unwrap_err().to_string();
+        assert!(
+            !err.contains("cloneuser") && !err.contains("supersecret"),
+            "clone error must not leak credentials: {err}"
+        );
+        assert!(
+            err.contains(&expected_safe_url),
+            "clone error should retain the redacted URL: {err}"
+        );
+
+        let last_err = manager
+            .build_status()
+            .last_build_error
+            .expect("failed clone should populate last_build_error");
+        assert!(
+            !last_err.contains("cloneuser") && !last_err.contains("supersecret"),
+            "last_build_error must not leak credentials: {last_err}"
+        );
+        assert!(
+            last_err.contains(&expected_safe_url),
+            "last_build_error should retain the redacted URL: {last_err}"
+        );
     }
 }

@@ -1153,19 +1153,35 @@ impl Instance {
     }
 
     pub async fn stop(&self) -> Result<()> {
+        self.stop_with_mode(true).await
+    }
+
+    pub async fn force_stop(&self) -> Result<()> {
+        self.stop_with_mode(false).await
+    }
+
+    async fn stop_with_mode(&self, graceful: bool) -> Result<()> {
         let child_opt = {
             let mut guard = self.child.lock();
             guard.take()
         };
 
         if let Some(child) = child_opt {
-            info!(
-                "Stopping instance {} (up for {:?})",
-                self.id,
-                self.start_time.elapsed()
-            );
+            if graceful {
+                info!(
+                    "Stopping instance {} (up for {:?})",
+                    self.id,
+                    self.start_time.elapsed()
+                );
+            } else {
+                info!(
+                    "Force-killing instance {} (up for {:?})",
+                    self.id,
+                    self.start_time.elapsed()
+                );
+            }
 
-            if let Some(cleanup) = reap_child(child, self.memory_reservation.clone(), true) {
+            if let Some(cleanup) = reap_child(child, self.memory_reservation.clone(), graceful) {
                 cleanup.await.context("Child cleanup task failed")?;
             }
         }

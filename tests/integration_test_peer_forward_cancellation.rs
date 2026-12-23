@@ -554,14 +554,15 @@ async fn cancelled_peer_forward_during_noise_body_buffer_does_not_leak_current_r
     let _ = tokio::fs::remove_file(cookbook_b_path).await;
 }
 
-/// #138: a peer that goes silent mid-stream while serving a forwarded
-/// `stream: true` request must not pin the forwarding node's in-flight slot
-/// forever. With `upstream_read_timeout_ms` set on Node B, each Noise
-/// peer-response body chunk is read under a per-chunk inactivity timeout, so a
-/// peer (Node A) that stalls partway through the streamed body is aborted and
-/// B's slot is released — without the client cancelling and well before the
-/// stall would otherwise end. Before the fix B held the slot for the full stall
-/// (here, until the mock resumed at 12s).
+/// A peer that goes silent mid-stream while serving a forwarded `stream: true`
+/// request must not pin either node's in-flight slot forever. With
+/// `upstream_read_timeout_ms` set on Node B, each Noise peer-response body
+/// chunk is read under a per-chunk inactivity timeout, so a peer (Node A) that
+/// stalls partway through the streamed body is aborted and B's slot is
+/// released without the client cancelling. Once B closes the Noise connection,
+/// A's persistent disconnect watcher on the Noise response stream detects the
+/// closed socket and drops the streaming body, releasing A's slot as well —
+/// well before the stall would otherwise end.
 #[tokio::test]
 async fn streaming_peer_forward_body_inactivity_timeout_releases_slot() {
     cleanup_procs("mock_server_peer_fwd_body_inact.sh").await;
@@ -569,11 +570,11 @@ async fn streaming_peer_forward_body_inactivity_timeout_releases_slot() {
     cleanup_by_port_range_pattern("1314[0-9]").await;
 
     let root = std::env::current_dir().unwrap();
-    // Node A's mock streams the first SSE chunk promptly, then stalls for 12s
+    // Node A's mock streams the first SSE chunk promptly, then stalls for 15s
     // before the rest. B's 1500ms inactivity bound must fire in that gap, far
-    // short of the 12s stall (the long stall leaves ample margin for A's
-    // instance spawn before declaring the slot leaked).
-    let mock_script = setup_slow_stream_mock_script(&root, "peer_fwd_body_inact", 12000).await;
+    // short of the 15s stall, and A's Noise disconnect watcher (5s poll) must
+    // release A's slot well before the 15s stall finishes too.
+    let mock_script = setup_slow_stream_mock_script(&root, "peer_fwd_body_inact", 15000).await;
 
     let config_a_path = root.join("tests/config_peer_fwd_body_inact_a.yaml");
     common::reset_metrics_file(&root, "node-a-inact").await;
@@ -673,45 +674,68 @@ async fn streaming_peer_forward_body_inactivity_timeout_releases_slot() {
 
     // Long client timeout (30s): the client never cancels, so only B's own
     // inactivity bound can release the slot. B forwards to A and streams the
-    // head + first body half to the client, then A stalls 12s. B must abort the
+    // head + first body chunk to the client, then A stalls 15s. B must abort the
     // stalled body read at ~1.5s, ending the client stream, rather than holding
-    // the stream open until the mock resumes at 12s.
-    let started = std::time::Instant::now();
-    let read_result = match client
+    // the stream open until the mock resumes at 15s.
+    let mut resp = client
         .post(format!("{NODE_B_INACT_URL}/v1/chat/completions"))
         .json(&body)
         .send()
         .await
-    {
-        // Reading the streamed body blocks until B aborts it (Err) or the stall
-        // ends. With the fix this errors at ~1.5s; without it, it would not
-        // resolve until the mock resumes at 12s.
-        Ok(resp) => resp.bytes().await.map(|_| ()),
-        Err(e) => Err(e),
+        .expect("forwarding request should return response headers");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "streaming request should succeed with 200 OK before stalling"
+    );
+    let first_chunk = resp
+        .chunk()
+        .await
+        .expect("first streamed chunk should arrive cleanly")
+        .expect("stream should yield at least one chunk before stalling");
+    assert!(
+        !first_chunk.is_empty(),
+        "first streamed chunk should contain data"
+    );
+
+    // The mock has now entered its 15s stall after emitting the first chunk.
+    let stall_started = std::time::Instant::now();
+    let read_result = loop {
+        match resp.chunk().await {
+            Ok(Some(_)) => continue,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
     };
-    let elapsed = started.elapsed();
+    let elapsed = stall_started.elapsed();
 
     assert!(
-        elapsed < Duration::from_secs(9),
-        "B should abort the stalled peer stream well before the 12s stall ends; took {elapsed:?}"
+        elapsed < Duration::from_secs(6),
+        "B should abort the stalled peer stream well before the 15s stall ends; took {elapsed:?}"
     );
     assert!(
         read_result.is_err(),
         "the streamed body should be aborted by B's inactivity bound, not completed"
     );
 
-    // The decisive check: B's slot returns to 0 well before the 12s stall would
-    // end. Without the inactivity bound B holds it until the mock resumes (~12s),
-    // so an 8s window fails on the old behavior and passes on the fix.
+    // Both nodes must release their slots under a shared deadline well before
+    // the 15s stall would end (~1.5s for B's inactivity timeout + <=5s for A's
+    // Noise disconnect poll, leaving comfortable margin under 11s).
+    let shared_deadline = stall_started + Duration::from_secs(11);
+    let remaining_for_b = shared_deadline.saturating_duration_since(std::time::Instant::now());
     assert!(
-        wait_for_current_requests(&client, NODE_B_INACT_URL, 0, Duration::from_secs(8)).await,
-        "node B's current_requests should return to 0 within 8s via the inactivity bound; \
+        wait_for_current_requests(&client, NODE_B_INACT_URL, 0, remaining_for_b).await,
+        "node B's current_requests should return to 0 before the 15s stall ends; \
          observed {}",
         current_requests(&client, NODE_B_INACT_URL).await
     );
-    // Node A (the serving node) has no inactivity bound configured, so it holds
-    // its own slot until its mock stall ends — that is orthogonal to this fix,
-    // which is about the *forwarding* node B not being pinned by a silent peer.
+    let remaining_for_a = shared_deadline.saturating_duration_since(std::time::Instant::now());
+    assert!(
+        wait_for_current_requests(&client, NODE_A_INACT_URL, 0, remaining_for_a).await,
+        "node A's current_requests should return to 0 before the 15s stall ends after B disconnects; \
+         observed {}",
+        current_requests(&client, NODE_A_INACT_URL).await
+    );
 
     graceful_stop(&mut proxy_a).await;
     graceful_stop(&mut proxy_b).await;

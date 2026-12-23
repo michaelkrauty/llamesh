@@ -2,6 +2,9 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// How often long-running waits poll the client TCP socket state for disconnect.
+pub const DISCONNECT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
 // Linux TCP states from include/net/tcp_states.h
 const TCP_CLOSE_WAIT: u8 = 8;
 const TCP_LAST_ACK: u8 = 9;
