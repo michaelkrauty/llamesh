@@ -288,7 +288,7 @@ impl Drop for RequestGuard {
                         )
                     };
                     if became_idle {
-                        state.notify_all_queues().await;
+                        state.notify_instance_idle(&lock).await;
                     } else {
                         state.notify_queue(&model, &profile).await;
                     }
@@ -1901,10 +1901,9 @@ pub async fn route_request(
                                     // If we only notify this model's queue, requests for other models
                                     // will never wake up to check if they can now evict this idle instance.
                                     if became_idle {
-                                        // Check if any drains can be cancelled (competitors may have
-                                        // been handled by peers or timed out while we were draining).
-                                        state.maybe_cancel_drains().await;
-                                        state.notify_all_queues().await;
+                                        // This also cancels drains that are no longer needed (competitors
+                                        // may have been handled by peers or timed out while we were draining).
+                                        state.notify_instance_idle(&instance_lock).await;
                                     } else {
                                         state.notify_queue(&model_name, &profile_id).await;
                                     }
@@ -1980,19 +1979,30 @@ pub async fn route_request(
                     // the fall-through error-return paths after the fallback attempt —
                     // so a request a peer serves successfully is not counted.
 
-                    // If local spawning failed repeatedly, try forwarding to a peer
-                    // before returning an error to the client.
-                    if matches!(e, NodeError::SpawnFailuresExhausted) {
-                        // Peers tried before the local attempts may have
-                        // recovered during them.
-                        excluded_peers.clear();
+                    // If local spawning failed repeatedly, or the local queue is full,
+                    // try forwarding to a peer before returning an error to the client.
+                    // A node that forwarded a request here handles a full queue itself,
+                    // so that is not forwarded again.
+                    if matches!(e, NodeError::SpawnFailuresExhausted)
+                        || (matches!(e, NodeError::QueueFull) && !prefer_local)
+                    {
+                        if matches!(e, NodeError::SpawnFailuresExhausted) {
+                            // Peers tried before the local attempts may have
+                            // recovered during them.
+                            excluded_peers.clear();
+                        }
                         loop {
                             routing_preflight(&state, &conn_handle, queue_deadline, &model_name, Some(&hash_metrics)).map_err(|error| *error)?;
                             let Some(peer) = state.find_peer_for_model(&model_to_use, &excluded_peers).await else {
                                 break;
                             };
-                            info!(event = "local_spawn_failed_peer_fallback", model = %model_name,
-                                peer = %peer.node_id, "Local spawn failures exhausted, falling back to peer");
+                            let event = if matches!(e, NodeError::QueueFull) {
+                                "local_queue_full_peer_fallback"
+                            } else {
+                                "local_spawn_failed_peer_fallback"
+                            };
+                            info!(event, model = %model_name, peer = %peer.node_id, reason = %e,
+                                "Cannot serve locally, falling back to peer");
                             let peer_forward_guard = state.track_peer_forward(&peer.node_id).await;
                             routing_preflight(&state, &conn_handle, queue_deadline, &model_name, Some(&hash_metrics)).map_err(|error| *error)?;
                             let outcome = await_unless_client_gone(

@@ -298,3 +298,223 @@ async fn reload_removing_requested_profile_ends_capacity_wait_despite_default_pr
     )
     .await;
 }
+
+const KEY: &str = "queued:default";
+
+/// A running instance of the cookbook's only profile, which allows one
+/// instance with one request at a time.
+async fn ready_instance(state: &NodeState, in_flight: usize) -> Arc<RwLock<Instance>> {
+    let hash = state.get_args_hash_for_key(KEY).await.unwrap();
+    let mut instance = Instance::new(
+        "ready".into(),
+        "queued".into(),
+        "default".into(),
+        "127.0.0.1".into(),
+        0,
+        hash,
+        false,
+    );
+    *instance.status.lock() = InstanceStatus::Ready;
+    instance.in_flight_requests = in_flight;
+    super::tests::attach_live_test_child(&instance);
+    let instance = Arc::new(RwLock::new(instance));
+    state
+        .instances
+        .write()
+        .await
+        .insert("ready".into(), instance.clone());
+    instance
+}
+
+async fn acquire(state: Arc<NodeState>, wait_ms: u64) -> Result<Arc<RwLock<Instance>>, NodeError> {
+    let (_, mut profile) = state.resolve_model(KEY).await.unwrap();
+    profile.max_wait_in_queue_ms = Some(wait_ms);
+    profile.max_queue_size = Some(0);
+    let version = state.cookbook_version.load(Ordering::SeqCst);
+    state
+        .get_instance_for_model("queued", &profile, true, version, None)
+        .await
+}
+
+/// The maintenance tick does not run in these tests, so a lost wake never ends.
+async fn assert_acquires(
+    request: impl std::future::Future<Output = Result<Arc<RwLock<Instance>>, NodeError>>,
+) {
+    tokio::time::timeout(Duration::from_secs(1), request)
+        .await
+        .expect("queued request was stranded beside a free slot")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_wake_passes_to_the_next_waiter() {
+    let (state, _dir) = state(0, true).await;
+    let instance = ready_instance(&state, 1).await;
+    let mut cancelled = Box::pin(acquire(state.clone(), 0));
+    assert!(futures::poll!(&mut cancelled).is_pending());
+    let mut survivor = Box::pin(acquire(state.clone(), 0));
+    assert!(futures::poll!(&mut survivor).is_pending());
+    assert_eq!(state.total_queue_length().await, 2);
+
+    // The slot frees and wakes the first request, whose client then leaves.
+    instance.write().await.in_flight_requests = 0;
+    assert!(state.notify_queue("queued", "default").await);
+    drop(cancelled);
+    assert_acquires(survivor).await;
+    assert!(state.pending_tokens.read().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn wake_that_arrives_at_the_deadline_passes_to_the_next_waiter() {
+    let (state, _dir) = state(0, true).await;
+    let instance = ready_instance(&state, 1).await;
+    let mut expiring = Box::pin(acquire(state.clone(), 50));
+    assert!(futures::poll!(&mut expiring).is_pending());
+    let mut survivor = Box::pin(acquire(state.clone(), 0));
+    assert!(futures::poll!(&mut survivor).is_pending());
+
+    instance.write().await.in_flight_requests = 0;
+    assert!(state.notify_queue("queued", "default").await);
+    tokio::time::advance(Duration::from_millis(60)).await;
+    assert!(matches!(expiring.await, Err(NodeError::QueueTimeout)));
+    assert_acquires(survivor).await;
+    assert!(state.pending_tokens.read().await.is_empty());
+}
+
+/// The waiter ahead leaves after a request decided to yield to it and before
+/// that request is in the queue, so its wake finds the queue empty.
+async fn waiter_ahead_leaves_before_enqueue(yield_under_lock: bool) {
+    let (state, _dir) = state(0, true).await;
+    let _instance = ready_instance(&state, 0).await;
+    let (mut entered, release) = guardrail_tests::install_pause(&state.test_hooks.before_enqueue);
+    let mut request = Box::pin(acquire(state.clone(), 0));
+    let ahead = if yield_under_lock {
+        // Past the fairness check, the request waits for the instance map.
+        let instances = state.instances.read().await;
+        assert!(futures::poll!(&mut request).is_pending());
+        let ahead = state.promote_pending_token(KEY.into(), 100).await;
+        drop(instances);
+        ahead
+    } else {
+        state.promote_pending_token(KEY.into(), 100).await
+    };
+    assert!(futures::poll!(&mut request).is_pending());
+    entered.try_recv().expect("request did not yield");
+    ahead.hand_off().await;
+    release.send(()).unwrap();
+    assert_acquires(request).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn fairness_enqueue_rechecks_capacity() {
+    waiter_ahead_leaves_before_enqueue(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn yield_enqueue_rechecks_capacity() {
+    waiter_ahead_leaves_before_enqueue(true).await;
+}
+
+#[tokio::test]
+async fn binary_update_frees_instance_limits_without_a_maintenance_tick() {
+    for in_flight in [0, 1] {
+        let (state, _dir) = state(0, true).await;
+        let instance = ready_instance(&state, in_flight).await;
+        let (tx, woken) = oneshot::channel();
+        state
+            .queues
+            .write()
+            .await
+            .insert(KEY.into(), VecDeque::from([QueueEntry { token: 1, tx }]));
+        // The queued request can start a replacement only once this one is gone.
+        if in_flight == 1 {
+            state.drain_instances_for_binary_update().await;
+            assert_eq!(state.instances.read().await.len(), 1);
+            // Requeue the waiter woken by the update itself.
+            let mut early = woken.await.unwrap();
+            early.release().await;
+            let (tx, woken) = oneshot::channel();
+            state
+                .queues
+                .write()
+                .await
+                .insert(KEY.into(), VecDeque::from([QueueEntry { token: 2, tx }]));
+            drop(SlotReleaseGuard::new(state.clone(), instance));
+            let _permit = tokio::time::timeout(Duration::from_secs(5), woken)
+                .await
+                .expect("finishing the last request did not wake the queue")
+                .unwrap();
+        } else {
+            state.drain_instances_for_binary_update().await;
+            let _permit = woken.await.unwrap();
+        }
+        assert!(state.instances.read().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn draining_instance_is_not_advertised_as_loaded() {
+    let (state, _dir) = state(0, true).await;
+    let instance = ready_instance(&state, 1).await;
+    assert_eq!(state.get_self_peer_state().await.loaded_models, [KEY]);
+    instance
+        .read()
+        .await
+        .draining
+        .store(true, Ordering::Relaxed);
+    let peer = state.get_self_peer_state().await;
+    assert!(peer.loaded_models.is_empty());
+    assert_eq!(peer.active_instances, 1);
+}
+
+#[tokio::test]
+async fn full_local_queue_falls_back_to_a_peer_unless_already_forwarded() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let served = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(move || {
+        served.fetch_add(1, Ordering::Relaxed);
+        async { axum::Json(serde_json::json!({"choices": []})) }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // Without a per-profile timeout: real sockets need real time.
+    let cookbook = serde_yaml::from_str("models: [{name: queued, profiles: [{id: default, max_instances: 1, model_path: /tmp/model.gguf, llama_server_args: ''}]}]").unwrap();
+    let (mut state, dir) = state_with_cookbook(0, cookbook).await;
+    // The peer below speaks plain HTTP.
+    Arc::get_mut(&mut state).unwrap().noise_context = None;
+    std::fs::write(dir.path().join("server"), "").unwrap();
+    state.build_manager.invalidate_binary_cache();
+    // Busier than this node, so routing picks this node first.
+    let mut peer = state.get_self_peer_state().await;
+    peer.node_id = "peer".into();
+    peer.address = address;
+    peer.total_queue_length = 100;
+    state.peers.write().await.insert("peer".into(), peer);
+    let _instance = ready_instance(&state, 1).await;
+    let (tx, _queued) = oneshot::channel();
+    state
+        .queues
+        .write()
+        .await
+        .insert(KEY.into(), VecDeque::from([QueueEntry { token: 1, tx }]));
+
+    for (hops, expected_hits) in [("0", 1), ("1", 1)] {
+        let req = Request::post("/v1/chat/completions")
+            .header("x-llama-mesh-hops", hops)
+            .body(Body::from(r#"{"model": "queued", "messages": []}"#))
+            .unwrap();
+        let result = crate::router::route_request(State(state.clone()), None, req)
+            .await
+            .map(IntoResponse::into_response);
+        if hops == "0" {
+            assert_eq!(result.unwrap().status(), axum::http::StatusCode::OK);
+            assert_eq!(state.metrics.errors_total.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(result.unwrap_err().error.type_, "queue_full");
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), expected_hits);
+    }
+    server.abort();
+}
